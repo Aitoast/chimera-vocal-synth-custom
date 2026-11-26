@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::GlottisExtConfig;
-use chimera::voice::human_airway::{LarynxExtConfig, OralAnatomyConfig, PiriformConfig};
+use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, OralAnatomyConfig, PiriformConfig, WallExtConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -694,7 +694,42 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
-    let mut v = HumanVoice::new_with_anatomy(FS, b, oversample, piriform, larynx_ext, oral_anatomy);
+    let wall_ext = j.get("wall_ext").and_then(|val| val.as_object()).map(|wx| {
+        let def = WallExtConfig::default();
+        let cfg = WallExtConfig {
+            pharynx_mass_scale: wx.get("pharynx_mass_scale").and_then(|x| x.as_f64()).unwrap_or(def.pharynx_mass_scale),
+            pharynx_res_scale: wx.get("pharynx_res_scale").and_then(|x| x.as_f64()).unwrap_or(def.pharynx_res_scale),
+            pharynx_stiff_scale: wx.get("pharynx_stiff_scale").and_then(|x| x.as_f64()).unwrap_or(def.pharynx_stiff_scale),
+            oral_mass_scale: wx.get("oral_mass_scale").and_then(|x| x.as_f64()).unwrap_or(def.oral_mass_scale),
+            oral_res_scale: wx.get("oral_res_scale").and_then(|x| x.as_f64()).unwrap_or(def.oral_res_scale),
+            oral_stiff_scale: wx.get("oral_stiff_scale").and_then(|x| x.as_f64()).unwrap_or(def.oral_stiff_scale),
+            pharynx_skin_rad: wx.get("pharynx_skin_rad").and_then(|x| x.as_f64()).unwrap_or(def.pharynx_skin_rad),
+            oral_skin_rad: wx.get("oral_skin_rad").and_then(|x| x.as_f64()).unwrap_or(def.oral_skin_rad),
+            viscous_scale: wx.get("viscous_scale").and_then(|x| x.as_f64()).unwrap_or(def.viscous_scale),
+            viscous_omega_hz: wx.get("viscous_omega_hz").and_then(|x| x.as_f64()).unwrap_or(def.viscous_omega_hz),
+        }
+        .clamped();
+        println!(
+            "custom wall_ext: ph=({}m,{}r,{}k,rad={}) or=({}m,{}r,{}k,rad={}) visc=({}x @ {}Hz)",
+            fixed(cfg.pharynx_mass_scale, 2),
+            fixed(cfg.pharynx_res_scale, 2),
+            fixed(cfg.pharynx_stiff_scale, 2),
+            fixed(cfg.pharynx_skin_rad, 2),
+            fixed(cfg.oral_mass_scale, 2),
+            fixed(cfg.oral_res_scale, 2),
+            fixed(cfg.oral_stiff_scale, 2),
+            fixed(cfg.oral_skin_rad, 2),
+            fixed(cfg.viscous_scale, 2),
+            fixed(cfg.viscous_omega_hz, 0),
+        );
+        cfg
+    });
+    let mut v = HumanVoice::new_with_config(
+        FS,
+        b,
+        oversample,
+        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext },
+    );
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];
     v.set_source(&SourcePatch {

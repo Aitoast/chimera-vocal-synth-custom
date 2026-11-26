@@ -2,7 +2,7 @@
 //! oversampled internal rate and decimated. The same code renders in real time (the browser's
 //! AudioWorklet, a DAW's audio thread) and offline, sample for sample.
 
-use super::human_airway::{HumanAirway, LarynxExtConfig, OralAnatomyConfig, PiriformConfig};
+use super::human_airway::{AirwayExtensions, HumanAirway, LarynxExtConfig, OralAnatomyConfig, PiriformConfig};
 use crate::airway::decimator::Decimator;
 use crate::anatomy::geom::Vec2;
 use crate::anatomy::human::{ArticKey, ArticPatch, BODY_MALE, HumanBody, N_ARTIC, NEUTRAL};
@@ -294,10 +294,20 @@ impl HumanVoice {
         larynx_ext: Option<LarynxExtConfig>,
         oral_anatomy: Option<OralAnatomyConfig>,
     ) -> Self {
+        Self::new_with_config(
+            fs_out,
+            body,
+            oversample,
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None },
+        )
+    }
+
+    /// A voice rendering at `fs_out` with full optional speaker airway/wall extensions.
+    pub fn new_with_config(fs_out: f64, body: HumanBody, oversample: usize, ext: AirwayExtensions) -> Self {
         let m = oversample;
         let fs = fs_out * m as f64;
-        let oral_anatomy = oral_anatomy.map(OralAnatomyConfig::clamped);
-        let airway = HumanAirway::new_with_anatomy(fs, body, piriform, larynx_ext, oral_anatomy);
+        let oral_anatomy = ext.oral_anatomy.map(OralAnatomyConfig::clamped);
+        let airway = HumanAirway::new_with_config(fs, body, ext);
         let n_tract = airway.n_ph + airway.n_or;
         let mut v = HumanVoice {
             fs_out,

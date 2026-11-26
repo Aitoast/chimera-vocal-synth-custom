@@ -7,7 +7,7 @@
 use crate::airway::network::{AirwayNetwork, Area, NoiseSpec, PortSpec, Tube, TubeSpec};
 use crate::anatomy::human::{HumanArtic, HumanBody, HumanFrame, HumanVocalTract};
 use crate::math::{PI, cbrt, clamp, exp, js_max, js_min, js_round, smoothstep as smooth, sqrt};
-use crate::physics::{C_SOUND, CM_H2O, RHO, WALL_NASAL, WALL_SOFT, WALL_TRACHEA};
+use crate::physics::{C_SOUND, CM_H2O, RHO, WALL_NASAL, WALL_SOFT, WALL_TRACHEA, WallParams};
 use serde::{Deserialize, Serialize};
 
 /// The teeth source's band tops out at f = St·u/δ, the jet's speed and eddy size where it meets the
@@ -206,6 +206,78 @@ impl OralAnatomyConfig {
     }
 }
 
+/// Regional vocal-tract yielding wall impedance, neck/cheek skin radiation, and mucosal
+/// boundary-layer viscous-thermal damping (Ishizaka, French & Flanagan 1975; Wakita & Fant 1978;
+/// Birkholz 2013).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WallExtConfig {
+    /// Pharynx soft-tissue wall mass multiplier (0.40..2.50, default 1.0).
+    pub pharynx_mass_scale: f64,
+    /// Pharynx soft-tissue wall resistance multiplier (0.35..3.50, default 1.0).
+    pub pharynx_res_scale: f64,
+    /// Pharynx soft-tissue wall stiffness multiplier (0.35..3.00, default 1.0).
+    pub pharynx_stiff_scale: f64,
+    /// Oral cavity wall mass multiplier (0.40..2.50, default 1.0).
+    pub oral_mass_scale: f64,
+    /// Oral cavity wall resistance multiplier (0.35..3.50, default 1.0).
+    pub oral_res_scale: f64,
+    /// Oral cavity wall stiffness multiplier (0.40..6.00, default 1.0; reflects hard-palate bone).
+    pub oral_stiff_scale: f64,
+    /// Pharynx/neck skin radiation weight (0.00..0.80, default 0.25).
+    pub pharynx_skin_rad: f64,
+    /// Oral/cheek skin radiation weight (0.00..0.80, default 0.25).
+    pub oral_skin_rad: f64,
+    /// Global vocal-tract boundary-layer viscous-thermal loss multiplier (0.40..3.00, default 1.0).
+    pub viscous_scale: f64,
+    /// Reference frequency (Hz) for boundary-layer viscous-thermal loss (300.0..3200.0, default 700.0).
+    pub viscous_omega_hz: f64,
+}
+
+impl Default for WallExtConfig {
+    fn default() -> Self {
+        WallExtConfig {
+            pharynx_mass_scale: 1.0,
+            pharynx_res_scale: 1.0,
+            pharynx_stiff_scale: 1.0,
+            oral_mass_scale: 1.0,
+            oral_res_scale: 1.0,
+            oral_stiff_scale: 1.0,
+            pharynx_skin_rad: 0.25,
+            oral_skin_rad: 0.25,
+            viscous_scale: 1.0,
+            viscous_omega_hz: 700.0,
+        }
+    }
+}
+
+impl WallExtConfig {
+    pub fn clamped(self) -> Self {
+        WallExtConfig {
+            pharynx_mass_scale: clamp(self.pharynx_mass_scale, 0.40, 2.50),
+            pharynx_res_scale: clamp(self.pharynx_res_scale, 0.35, 3.50),
+            pharynx_stiff_scale: clamp(self.pharynx_stiff_scale, 0.35, 3.00),
+            oral_mass_scale: clamp(self.oral_mass_scale, 0.40, 2.50),
+            oral_res_scale: clamp(self.oral_res_scale, 0.35, 3.50),
+            oral_stiff_scale: clamp(self.oral_stiff_scale, 0.40, 6.00),
+            pharynx_skin_rad: clamp(self.pharynx_skin_rad, 0.0, 0.80),
+            oral_skin_rad: clamp(self.oral_skin_rad, 0.0, 0.80),
+            viscous_scale: clamp(self.viscous_scale, 0.40, 3.00),
+            viscous_omega_hz: clamp(self.viscous_omega_hz, 300.0, 3200.0),
+        }
+    }
+}
+
+/// Bundle of optional speaker-specific physical airway extensions.
+/// All `None` preserves the baseline engine bit-for-bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AirwayExtensions {
+    pub piriform: Option<PiriformConfig>,
+    pub larynx_ext: Option<LarynxExtConfig>,
+    pub oral_anatomy: Option<OralAnatomyConfig>,
+    pub wall_ext: Option<WallExtConfig>,
+}
+
 #[derive(Clone, Debug)]
 pub struct HumanAirway {
     pub net: AirwayNetwork,
@@ -231,6 +303,8 @@ pub struct HumanAirway {
     pub vestibule: Option<usize>,
     /// Active oral anatomy configuration, if any.
     pub oral_anatomy: Option<OralAnatomyConfig>,
+    /// Active regional wall impedance & viscous-thermal damping configuration, if any.
+    pub wall_ext: Option<WallExtConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -318,9 +392,20 @@ impl HumanAirway {
         larynx_ext: Option<LarynxExtConfig>,
         oral_anatomy: Option<OralAnatomyConfig>,
     ) -> Self {
+        Self::new_with_config(
+            fs,
+            body,
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None },
+        )
+    }
+
+    /// `fs`: internal sample rate (Hz) with full optional speaker anatomical & wall extensions.
+    pub fn new_with_config(fs: f64, body: HumanBody, ext: AirwayExtensions) -> Self {
         let k = body.scale;
-        let larynx_ext = larynx_ext.map(LarynxExtConfig::clamped);
-        let oral_anatomy = oral_anatomy.map(OralAnatomyConfig::clamped);
+        let piriform = ext.piriform;
+        let larynx_ext = ext.larynx_ext.map(LarynxExtConfig::clamped);
+        let oral_anatomy = ext.oral_anatomy.map(OralAnatomyConfig::clamped);
+        let wall_ext = ext.wall_ext.map(WallExtConfig::clamped);
         let mut tract = if let Some(oa) = oral_anatomy {
             HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
         } else {
@@ -331,6 +416,14 @@ impl HumanAirway {
             tract.epilarynx_area_scale = lex.epilarynx_area_scale;
         }
         let mut net = AirwayNetwork::new(fs);
+        if let Some(wx) = wall_ext {
+            if wx.viscous_scale != 1.0 {
+                net.viscous_scale = wx.viscous_scale;
+            }
+            if wx.viscous_omega_hz != 700.0 {
+                net.viscous_omega = 2.0 * PI * wx.viscous_omega_hz;
+            }
+        }
         let dx_min = (C_SOUND / fs) / 0.93;
         let dx_stable = (C_SOUND / fs) / 0.97;
         // node counts from the shortest expected lengths (larynx raised, lips retracted)
@@ -340,11 +433,27 @@ impl HumanAirway {
         let n_ph = (8.0f64).max((ph_min_len / dx_min).floor()) as usize;
         let n_or = (8.0f64).max((or_min_len / dx_min).floor()) as usize;
 
+        let (wall_ph, rad_ph, wall_or, rad_or) = if let Some(wx) = wall_ext {
+            let wp = WallParams {
+                mass: WALL_SOFT.mass * wx.pharynx_mass_scale,
+                resistance: WALL_SOFT.resistance * wx.pharynx_res_scale,
+                stiffness: WALL_SOFT.stiffness * wx.pharynx_stiff_scale,
+            };
+            let wo = WallParams {
+                mass: WALL_SOFT.mass * wx.oral_mass_scale,
+                resistance: WALL_SOFT.resistance * wx.oral_res_scale,
+                stiffness: WALL_SOFT.stiffness * wx.oral_stiff_scale,
+            };
+            (wp, wx.pharynx_skin_rad, wo, wx.oral_skin_rad)
+        } else {
+            (WALL_SOFT, 0.25, WALL_SOFT, 0.25)
+        };
+
         let tr_len = 12.0 * k;
         let trachea = net.add_tube(TubeSpec::new("trachea", js_max(6.0, (tr_len / js_max(dx_min, 0.9 * k)).floor()) as usize, tr_len, Area::Uniform(2.5 * k * k)).wall(Some(WALL_TRACHEA)));
-        let pharynx = net.add_tube(TubeSpec::new("pharynx", n_ph, 8.8 * k, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.25));
+        let pharynx = net.add_tube(TubeSpec::new("pharynx", n_ph, 8.8 * k, Area::Uniform(3.0 * k * k)).wall(Some(wall_ph)).radiating(rad_ph).perimeter(1.25));
         let or_init_len = if or_len_scale == 1.0 { 8.3 * k } else { js_max(8.3 * k * or_len_scale, n_or as f64 * dx_stable) };
-        let oral = net.add_tube(TubeSpec::new("oral", n_or, or_init_len, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.5));
+        let oral = net.add_tube(TubeSpec::new("oral", n_or, or_init_len, Area::Uniform(3.0 * k * k)).wall(Some(wall_or)).radiating(rad_or).perimeter(1.5));
         let na_len = 11.4 * k;
         let n_na = js_max(8.0, (na_len / js_max(dx_min, 0.5 * k)).floor()) as usize;
         let na_areas: Vec<f64> = (0..n_na)
@@ -506,6 +615,7 @@ impl HumanAirway {
             larynx_ext,
             vestibule,
             oral_anatomy,
+            wall_ext,
             lungs,
             lung_port,
             lung_port_excess,
