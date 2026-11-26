@@ -268,6 +268,62 @@ impl WallExtConfig {
     }
 }
 
+/// Head baffle spherical diffraction, lip radiation impedance scaling, and lip-nostril dual
+/// radiation path-length delay & directivity (Morse & Ingard 1968; Flanagan 1972;
+/// Chalker & Mackerras 1985; Arnela et al. 2013).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RadiationExtConfig {
+    /// Lip radiation inertance multiplier (0.55..1.60, default 1.0 = infinite baffle 8ρ/(3π√(πA))).
+    /// Controls acoustic end-correction ΔL and high formant (F2–F5) frequencies.
+    #[serde(alias = "lip_inertance_scale")]
+    pub lip_inertance_scale: f64,
+    /// Lip radiation resistance multiplier (0.50..2.00, default 1.0 = 128ρc/(9π²A)).
+    /// Controls high-frequency radiation damping (B3–B5) and mouth radiation efficiency.
+    #[serde(alias = "lip_resistance_scale")]
+    pub lip_resistance_scale: f64,
+    /// Spherical head baffle radius (cm, 5.5..12.0, default 8.5 cm).
+    /// Diffraction corner f_h = c / (2π R_head) ≈ 460..1010 Hz.
+    #[serde(alias = "head_radius_cm")]
+    pub head_radius_cm: f64,
+    /// Spherical head baffle front-axis diffraction strength (0.0..1.0, default 0.0 = off / monopole).
+    /// 1.0 = full rigid-sphere +6.02 dB (2×) high-frequency diffraction gain above ka >> 1.
+    #[serde(alias = "baffle_strength")]
+    pub baffle_strength: f64,
+    /// Acoustic path-length difference from lips to nostrils (cm, 0.0..4.5, default 0.0).
+    #[serde(alias = "nostril_delay_cm")]
+    pub nostril_delay_cm: f64,
+    /// Nostril-to-lip front-axis radiation directivity ratio (0.20..2.00, default 1.0).
+    #[serde(alias = "nostril_gain")]
+    pub nostril_gain: f64,
+}
+
+impl Default for RadiationExtConfig {
+    fn default() -> Self {
+        RadiationExtConfig {
+            lip_inertance_scale: 1.0,
+            lip_resistance_scale: 1.0,
+            head_radius_cm: 8.5,
+            baffle_strength: 0.0,
+            nostril_delay_cm: 0.0,
+            nostril_gain: 1.0,
+        }
+    }
+}
+
+impl RadiationExtConfig {
+    pub fn clamped(self) -> Self {
+        RadiationExtConfig {
+            lip_inertance_scale: clamp(self.lip_inertance_scale, 0.55, 1.60),
+            lip_resistance_scale: clamp(self.lip_resistance_scale, 0.50, 2.00),
+            head_radius_cm: clamp(self.head_radius_cm, 5.5, 12.0),
+            baffle_strength: clamp(self.baffle_strength, 0.0, 1.0),
+            nostril_delay_cm: clamp(self.nostril_delay_cm, 0.0, 4.5),
+            nostril_gain: clamp(self.nostril_gain, 0.20, 2.00),
+        }
+    }
+}
+
 /// Bundle of optional speaker-specific physical airway extensions.
 /// All `None` preserves the baseline engine bit-for-bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -276,6 +332,7 @@ pub struct AirwayExtensions {
     pub larynx_ext: Option<LarynxExtConfig>,
     pub oral_anatomy: Option<OralAnatomyConfig>,
     pub wall_ext: Option<WallExtConfig>,
+    pub radiation_ext: Option<RadiationExtConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -305,6 +362,8 @@ pub struct HumanAirway {
     pub oral_anatomy: Option<OralAnatomyConfig>,
     /// Active regional wall impedance & viscous-thermal damping configuration, if any.
     pub wall_ext: Option<WallExtConfig>,
+    /// Active head baffle diffraction & lip-nostril dual radiation configuration, if any.
+    pub radiation_ext: Option<RadiationExtConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -395,7 +454,7 @@ impl HumanAirway {
         Self::new_with_config(
             fs,
             body,
-            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None },
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None },
         )
     }
 
@@ -406,6 +465,7 @@ impl HumanAirway {
         let larynx_ext = ext.larynx_ext.map(LarynxExtConfig::clamped);
         let oral_anatomy = ext.oral_anatomy.map(OralAnatomyConfig::clamped);
         let wall_ext = ext.wall_ext.map(WallExtConfig::clamped);
+        let radiation_ext = ext.radiation_ext.map(RadiationExtConfig::clamped);
         let mut tract = if let Some(oa) = oral_anatomy {
             HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
         } else {
@@ -599,6 +659,14 @@ impl HumanAirway {
         let rad_lips = net.add_radiation(oral.last_node());
         let rad_nose = net.add_radiation(nasal.last_node());
         net.finalize();
+        if let Some(rx) = radiation_ext {
+            if rx.lip_inertance_scale != 1.0 || rx.lip_resistance_scale != 1.0 {
+                net.set_radiation_scale(rad_lips, rx.lip_inertance_scale, rx.lip_resistance_scale);
+            }
+            if rx.baffle_strength > 0.0 || rx.nostril_delay_cm > 0.0 || rx.nostril_gain != 1.0 {
+                net.set_head_radiation(rad_lips, rad_nose, rx.head_radius_cm, rx.baffle_strength, rx.nostril_delay_cm, rx.nostril_gain);
+            }
+        }
         HumanAirway {
             net,
             tract,
@@ -616,6 +684,7 @@ impl HumanAirway {
             vestibule,
             oral_anatomy,
             wall_ext,
+            radiation_ext,
             lungs,
             lung_port,
             lung_port_excess,

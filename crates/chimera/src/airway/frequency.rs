@@ -110,8 +110,14 @@ pub fn transfer_function(el: &LinearElements, inject: usize, freqs: &[f64], cut:
             rad_yi[k] = 0.0;
             if let Some(r) = rad_of[k] {
                 let a = el.rad_area[r];
-                let lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
-                let rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
+                let mut lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
+                let mut rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
+                if el.rad_lr_scale[r] != 1.0 {
+                    lr *= el.rad_lr_scale[r];
+                }
+                if el.rad_rr_scale[r] != 1.0 {
+                    rr *= el.rad_rr_scale[r];
+                }
                 rad_yr[k] = 1.0 / rr;
                 rad_yi[k] = -1.0 / (w * lr);
                 gr += rad_yr[k];

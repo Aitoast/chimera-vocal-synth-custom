@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::GlottisExtConfig;
-use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, OralAnatomyConfig, PiriformConfig, WallExtConfig};
+use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, WallExtConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -724,11 +724,33 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
+    let radiation_ext = j.get("radiation_ext").and_then(|val| val.as_object()).map(|rx| {
+        let def = RadiationExtConfig::default();
+        let cfg = RadiationExtConfig {
+            lip_inertance_scale: rx.get("lip_inertance_scale").and_then(|x| x.as_f64()).unwrap_or(def.lip_inertance_scale),
+            lip_resistance_scale: rx.get("lip_resistance_scale").and_then(|x| x.as_f64()).unwrap_or(def.lip_resistance_scale),
+            head_radius_cm: rx.get("head_radius_cm").and_then(|x| x.as_f64()).unwrap_or(def.head_radius_cm),
+            baffle_strength: rx.get("baffle_strength").and_then(|x| x.as_f64()).unwrap_or(def.baffle_strength),
+            nostril_delay_cm: rx.get("nostril_delay_cm").and_then(|x| x.as_f64()).unwrap_or(def.nostril_delay_cm),
+            nostril_gain: rx.get("nostril_gain").and_then(|x| x.as_f64()).unwrap_or(def.nostril_gain),
+        }
+        .clamped();
+        println!(
+            "custom radiation_ext: lip=(Lr={}x, Rr={}x) head=(R={}cm, g={}) nostril=(delay={}cm, gain={}x)",
+            fixed(cfg.lip_inertance_scale, 2),
+            fixed(cfg.lip_resistance_scale, 2),
+            fixed(cfg.head_radius_cm, 2),
+            fixed(cfg.baffle_strength, 2),
+            fixed(cfg.nostril_delay_cm, 2),
+            fixed(cfg.nostril_gain, 2),
+        );
+        cfg
+    });
     let mut v = HumanVoice::new_with_config(
         FS,
         b,
         oversample,
-        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext },
+        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext },
     );
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];

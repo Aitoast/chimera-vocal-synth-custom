@@ -143,6 +143,7 @@ fn wall_ext_with_all_5_extensions_holds_across_rates_extremes_and_block_sizes() 
             vestibule_vol_cm3: 0.60,
         }),
         wall_ext: None,
+        ..Default::default()
     };
     let gext = GlottisExtConfig {
         opening_power: 1.2,

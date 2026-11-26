@@ -16,7 +16,7 @@
 //!
 //! Real time: `step()` and the control-rate setters allocate nothing.
 
-use crate::math::{PI, Rng, cbrt, exp, js_max, js_min, sqrt};
+use crate::math::{PI, Rng, cbrt, cos, exp, js_max, js_min, sin, sqrt};
 use crate::physics::{C_SOUND, MU, NU, RE_CRIT, RHO, RHO_C2, WallParams};
 
 /// Initial cross-sectional area(s) of a tube.
@@ -158,6 +158,8 @@ pub struct LinearElements {
     pub fixed: Vec<bool>,
     pub rad_nodes: Vec<usize>,
     pub rad_area: Vec<f64>,
+    pub rad_lr_scale: Vec<f64>,
+    pub rad_rr_scale: Vec<f64>,
 }
 
 /// Below this a state is nothing (the network's own silence is 1e-9): see `flush_tiny`.
@@ -327,9 +329,28 @@ pub struct AirwayNetwork {
     rad_nodes: Vec<usize>,
     rad_ul: Vec<f64>,
     rad_l_prev: Vec<f64>,
+    /// per-radiator radiation inertance & resistance multipliers (default 1.0)
+    rad_lr_scale: Vec<f64>,
+    rad_rr_scale: Vec<f64>,
     /// radiated volume velocity of each radiator (telemetry)
     pub rad_u: Vec<f64>,
     rad_prev_total: f64,
+    // Round 08: optional spherical head baffle diffraction + lip-nostril dual path delay
+    rad_split_enabled: bool,
+    rad_lips_idx: usize,
+    rad_nose_idx: usize,
+    rad_lips_prev: f64,
+    rad_nose_prev: f64,
+    rad_skin_prev: f64,
+    baffle_b0: f64,
+    baffle_b1: f64,
+    baffle_a1: f64,
+    baffle_x1: f64,
+    baffle_y1: f64,
+    nostril_buf: [f64; 64],
+    nostril_pos: usize,
+    nostril_delay_samples: f64,
+    nostril_gain: f64,
 
     // --- sources/boundaries ---
     noise: Vec<NoiseSource>,
@@ -431,8 +452,25 @@ impl AirwayNetwork {
             rad_nodes: Vec::new(),
             rad_ul: Vec::new(),
             rad_l_prev: Vec::new(),
+            rad_lr_scale: Vec::new(),
+            rad_rr_scale: Vec::new(),
             rad_u: Vec::new(),
             rad_prev_total: 0.0,
+            rad_split_enabled: false,
+            rad_lips_idx: 0,
+            rad_nose_idx: 0,
+            rad_lips_prev: 0.0,
+            rad_nose_prev: 0.0,
+            rad_skin_prev: 0.0,
+            baffle_b0: 1.0,
+            baffle_b1: 0.0,
+            baffle_a1: 0.0,
+            baffle_x1: 0.0,
+            baffle_y1: 0.0,
+            nostril_buf: [0.0; 64],
+            nostril_pos: 0,
+            nostril_delay_samples: 0.0,
+            nostril_gain: 1.0,
             noise: Vec::with_capacity(16),
             noise_next: Vec::with_capacity(16),
             rng: Rng::new(12345),
@@ -628,6 +666,8 @@ impl AirwayNetwork {
         let nr = self.rad_nodes.len();
         self.rad_ul = zf(nr);
         self.rad_l_prev = zf(nr);
+        self.rad_lr_scale = vec![1.0; nr];
+        self.rad_rr_scale = vec![1.0; nr];
         self.rad_u = zf(nr);
         for r in 0..nr {
             self.rad_of[self.rad_nodes[r]] = r as i32;
@@ -747,13 +787,72 @@ impl AirwayNetwork {
         self.flush_tiny();
     }
 
+    /// Scale the Flanagan radiation inertance (`lr`) and resistance (`rr`) of a radiator.
+    pub fn set_radiation_scale(&mut self, rad_idx: usize, lr_scale: f64, rr_scale: f64) {
+        if rad_idx < self.rad_lr_scale.len() {
+            self.rad_lr_scale[rad_idx] = lr_scale;
+            self.rad_rr_scale[rad_idx] = rr_scale;
+        }
+    }
+
+    /// Configure causal spherical head baffle diffraction (Tustin bilinear 1-pole/1-zero shelf)
+    /// and lip-to-nostril acoustic path delay + directivity gain.
+    pub fn set_head_radiation(
+        &mut self,
+        rad_lips: usize,
+        rad_nose: usize,
+        head_radius_cm: f64,
+        baffle_strength: f64,
+        nostril_delay_cm: f64,
+        nostril_gain: f64,
+    ) {
+        self.rad_lips_idx = rad_lips;
+        self.rad_nose_idx = rad_nose;
+        let active = baffle_strength > 0.0 || nostril_delay_cm > 0.0 || nostril_gain != 1.0;
+        self.rad_split_enabled = active;
+        if !active {
+            self.baffle_b0 = 1.0;
+            self.baffle_b1 = 0.0;
+            self.baffle_a1 = 0.0;
+            self.nostril_delay_samples = 0.0;
+            self.nostril_gain = 1.0;
+            return;
+        }
+        // Pre-warped Tustin bilinear for H(s) = (1 + (1 + g) * s / omega_h) / (1 + s / omega_h)
+        if baffle_strength > 0.0 {
+            let omega_h = C_SOUND / js_max(head_radius_cm, 1.0);
+            let half_w = js_min(0.45 * PI, omega_h / (2.0 * self.fs));
+            let k = cos(half_w) / js_max(1e-9, sin(half_w));
+            let d = 1.0 + k;
+            let gp1 = 1.0 + baffle_strength;
+            self.baffle_b0 = (1.0 + gp1 * k) / d;
+            self.baffle_b1 = (1.0 - gp1 * k) / d;
+            self.baffle_a1 = (1.0 - k) / d;
+        } else {
+            self.baffle_b0 = 1.0;
+            self.baffle_b1 = 0.0;
+            self.baffle_a1 = 0.0;
+        }
+        self.nostril_delay_samples = js_min(62.0, js_max(0.0, (nostril_delay_cm / C_SOUND) * self.fs));
+        self.nostril_gain = nostril_gain;
+    }
+
     /// How many of the states `flush_tiny` looks after are denormal (for tests: none should be).
     pub fn denormal_states(&self) -> usize {
         let per_node = [&self.p, &self.wall_v, &self.wall_y, &self.vol_src1, &self.vol_src2];
         let per_branch = [&self.u, &self.mom, &self.rad_ul, &self.rad_u];
         let arrays = per_node.iter().chain(per_branch.iter()).map(|a| a.iter().filter(|x| is_denormal(**x)).count()).sum::<usize>();
         let noise = self.noise.iter().map(|s| [s.hp, s.lp1, s.lp2, s.level].iter().filter(|x| is_denormal(**x)).count()).sum::<usize>();
-        arrays + noise + is_denormal(self.rad_prev_total) as usize
+        let extra_rad = if self.rad_split_enabled {
+            [self.rad_lips_prev, self.rad_nose_prev, self.rad_skin_prev, self.baffle_x1, self.baffle_y1]
+                .iter()
+                .filter(|x| is_denormal(**x))
+                .count()
+                + self.nostril_buf.iter().filter(|x| is_denormal(**x)).count()
+        } else {
+            0
+        };
+        arrays + noise + extra_rad + is_denormal(self.rad_prev_total) as usize
     }
 
     /// Zero whatever has decayed to nothing, each on its own. The flush above waits for the whole
@@ -782,6 +881,16 @@ impl AirwayNetwork {
             tiny(&mut self.rad_u[r]);
         }
         tiny(&mut self.rad_prev_total);
+        if self.rad_split_enabled {
+            tiny(&mut self.rad_lips_prev);
+            tiny(&mut self.rad_nose_prev);
+            tiny(&mut self.rad_skin_prev);
+            tiny(&mut self.baffle_x1);
+            tiny(&mut self.baffle_y1);
+            for x in self.nostril_buf.iter_mut() {
+                tiny(x);
+            }
+        }
         for s in self.noise.iter_mut() {
             tiny(&mut s.hp);
             tiny(&mut s.lp1);
@@ -826,6 +935,14 @@ impl AirwayNetwork {
         self.u.fill(0.0);
         self.mom.fill(0.0);
         self.rad_ul.fill(0.0);
+        if self.rad_split_enabled {
+            self.rad_lips_prev = 0.0;
+            self.rad_nose_prev = 0.0;
+            self.rad_skin_prev = 0.0;
+            self.baffle_x1 = 0.0;
+            self.baffle_y1 = 0.0;
+            self.nostril_buf.fill(0.0);
+        }
     }
 
     pub fn noise_sources(&self) -> &[NoiseSource] {
@@ -1133,8 +1250,16 @@ impl AirwayNetwork {
             } else {
                 let r = r as usize;
                 let a = if self.area[k] > 1e-4 { self.area[k] } else { 1e-4 };
-                let lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
-                let rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
+                let mut lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
+                let mut rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
+                let lrs = self.rad_lr_scale[r];
+                let rrs = self.rad_rr_scale[r];
+                if lrs != 1.0 {
+                    lr *= lrs;
+                }
+                if rrs != 1.0 {
+                    rr *= rrs;
+                }
                 let p_old = self.p[k];
                 // energy-safe: when the radiation inertance grows (aperture closing) conserve momentum
                 let lp = self.rad_l_prev[r];
@@ -1157,8 +1282,40 @@ impl AirwayNetwork {
                 rad_total += ur;
             }
         }
-        let out = (rad_total - self.rad_prev_total) * inv_t;
-        self.rad_prev_total = rad_total;
+        let out = if self.rad_split_enabled {
+            let u_lips = self.rad_u[self.rad_lips_idx];
+            let u_nose = self.rad_u[self.rad_nose_idx];
+            let p_lips = (u_lips - self.rad_lips_prev) * inv_t;
+            let p_nose = (u_nose - self.rad_nose_prev) * inv_t;
+            let p_skin = (wall_rad_sum - self.rad_skin_prev) * inv_t;
+            self.rad_lips_prev = u_lips;
+            self.rad_nose_prev = u_nose;
+            self.rad_skin_prev = wall_rad_sum;
+            self.rad_prev_total = rad_total;
+
+            // Causal spherical head baffle diffraction (Tustin 1st-order shelf on lip radiation)
+            let p_lips_baffled = self.baffle_b0 * p_lips + self.baffle_b1 * self.baffle_x1 - self.baffle_a1 * self.baffle_y1;
+            self.baffle_x1 = p_lips;
+            self.baffle_y1 = p_lips_baffled;
+
+            // Nostril-to-lip path-length delay (linearly interpolated 64-sample ring buffer) + gain
+            let p_nose_del = if self.nostril_delay_samples > 0.0 {
+                self.nostril_buf[self.nostril_pos] = p_nose;
+                let d_int = self.nostril_delay_samples as usize;
+                let frac = self.nostril_delay_samples - d_int as f64;
+                let i0 = (self.nostril_pos + 64 - d_int) & 63;
+                let i1 = (self.nostril_pos + 63 - d_int) & 63;
+                self.nostril_pos = (self.nostril_pos + 1) & 63;
+                self.nostril_buf[i0] + frac * (self.nostril_buf[i1] - self.nostril_buf[i0])
+            } else {
+                p_nose
+            };
+            p_lips_baffled + p_nose_del * self.nostril_gain + p_skin
+        } else {
+            let o = (rad_total - self.rad_prev_total) * inv_t;
+            self.rad_prev_total = rad_total;
+            o
+        };
         self.out = out;
         out
     }
@@ -1268,6 +1425,8 @@ impl AirwayNetwork {
             fixed: self.fixed.clone(),
             rad_nodes: self.rad_nodes.clone(),
             rad_area: self.rad_nodes.iter().map(|&k| js_max(a_t[k], 1e-4)).collect(),
+            rad_lr_scale: self.rad_lr_scale.clone(),
+            rad_rr_scale: self.rad_rr_scale.clone(),
         }
     }
 
@@ -1287,5 +1446,12 @@ impl AirwayNetwork {
         self.rad_ul.fill(0.0);
         self.rad_l_prev.fill(0.0);
         self.rad_prev_total = 0.0;
+        self.rad_lips_prev = 0.0;
+        self.rad_nose_prev = 0.0;
+        self.rad_skin_prev = 0.0;
+        self.baffle_x1 = 0.0;
+        self.baffle_y1 = 0.0;
+        self.nostril_buf.fill(0.0);
+        self.nostril_pos = 0;
     }
 }
