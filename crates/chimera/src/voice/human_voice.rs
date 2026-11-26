@@ -2,7 +2,7 @@
 //! oversampled internal rate and decimated. The same code renders in real time (the browser's
 //! AudioWorklet, a DAW's audio thread) and offline, sample for sample.
 
-use super::human_airway::HumanAirway;
+use super::human_airway::{HumanAirway, PiriformConfig};
 use crate::airway::decimator::Decimator;
 use crate::anatomy::geom::Vec2;
 use crate::anatomy::human::{ArticKey, ArticPatch, BODY_MALE, HumanBody, N_ARTIC};
@@ -122,6 +122,40 @@ impl SourcePatch {
     }
 }
 
+/// Speaker-level vocal-tract resonance offsets persisted across sung/spoken gestures (Stage 2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResonanceBias {
+    /// baseline velopharyngeal port opening (cm², 0..0.45) for nasal resonance
+    pub velum: f64,
+    /// larynx height offset (cm, -1.2..1.2; + brighter/shorter pharynx, - darker/deeper)
+    pub larynx: f64,
+    /// epilaryngeal narrowing offset (0..0.85; singer's formant / mask ring at 2.5-3.5 kHz)
+    pub epilarynx: f64,
+    /// ventricular-fold narrowing offset (0..0.6; throat depth/edge)
+    pub ventricular: f64,
+    /// lip spreading bias (-0.35..0.35; + smiling/bright, - rounded/dark)
+    pub lip_width: f64,
+}
+
+/// Direct physical overrides on the parametric vocal-fold model (Stage 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GlottisOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_quotient: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skew: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closure_sharpness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shimmer: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<f64>,
+}
+
 pub const SCOPE_POINTS: usize = 256;
 const SCOPE_LEN: usize = 4096;
 
@@ -207,6 +241,10 @@ pub struct HumanVoice {
     lim_release: f64,
     /// tissue may compress this far (cm) before the palate stops the articulator
     pub max_penetration: f64,
+    /// speaker-level vocal-tract resonance offsets (Stage 2)
+    pub resonance_bias: ResonanceBias,
+    /// direct physical glottis overrides (Stage 3)
+    pub glottis_override: GlottisOverride,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -221,9 +259,14 @@ pub fn oversample_for(fs_out: f64) -> usize {
 impl HumanVoice {
     /// A voice rendering at `fs_out`, simulating at `fs_out · oversample`.
     pub fn new(fs_out: f64, body: HumanBody, oversample: usize) -> Self {
+        Self::new_with_piriform(fs_out, body, oversample, None)
+    }
+
+    /// A voice rendering at `fs_out` with optional bilateral asymmetric piriform fossae.
+    pub fn new_with_piriform(fs_out: f64, body: HumanBody, oversample: usize, piriform: Option<PiriformConfig>) -> Self {
         let m = oversample;
         let fs = fs_out * m as f64;
-        let airway = HumanAirway::new(fs, body);
+        let airway = HumanAirway::new_with_piriform(fs, body, piriform);
         let n_tract = airway.n_ph + airway.n_or;
         let mut v = HumanVoice {
             fs_out,
@@ -271,6 +314,8 @@ impl HumanVoice {
             lim_hold_n: crate::math::js_round(0.025 * fs_out) as i64,
             lim_release: exp(-1.0 / (0.2 * fs_out)),
             max_penetration: 0.1,
+            resonance_bias: ResonanceBias::default(),
+            glottis_override: GlottisOverride::default(),
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -365,6 +410,55 @@ impl HumanVoice {
         g.vibrato_rate = s.vibrato_rate;
         g.drift = s.drift;
         g.effort = effort_at(s.pressure);
+        let ov = self.glottis_override;
+        if let Some(x) = ov.open_quotient {
+            g.open_quotient = clamp(x, 0.35, 0.92);
+        }
+        if let Some(x) = ov.skew {
+            g.skew = clamp(x, 0.45, 0.88);
+        }
+        if let Some(x) = ov.closure_sharpness {
+            g.closure_sharpness = clamp(x, 0.0, 1.0);
+        }
+        if let Some(x) = ov.jitter {
+            g.jitter = clamp(x, 0.0, 0.025);
+        }
+        if let Some(x) = ov.shimmer {
+            g.shimmer = clamp(x, 0.0, 0.15);
+        }
+        if let Some(x) = ov.drift {
+            g.drift = clamp(x, 0.0, 20.0);
+        }
+    }
+
+    pub fn set_resonance_bias(&mut self, bias: ResonanceBias) {
+        self.resonance_bias = bias;
+    }
+
+    pub fn set_glottis_override(&mut self, ov: GlottisOverride) {
+        self.glottis_override = ov;
+        self.apply_source();
+    }
+
+    #[inline]
+    fn with_resonance_bias(&self, mut x: crate::anatomy::human::HumanArtic) -> crate::anatomy::human::HumanArtic {
+        let b = self.resonance_bias;
+        if b.velum != 0.0 {
+            x.velum = clamp(x.velum + b.velum, 0.0, 1.5);
+        }
+        if b.larynx != 0.0 {
+            x.larynx = clamp(x.larynx + b.larynx, -1.5, 1.5);
+        }
+        if b.epilarynx != 0.0 {
+            x.epilarynx = clamp(x.epilarynx + b.epilarynx, 0.0, 1.0);
+        }
+        if b.ventricular != 0.0 {
+            x.ventricular = clamp(x.ventricular + b.ventricular, 0.0, 1.0);
+        }
+        if b.lip_width != 0.0 {
+            x.lip_width = clamp(x.lip_width + b.lip_width, 0.0, 1.0);
+        }
+        x
     }
 
     /// Render `out.len()` output samples.
@@ -497,10 +591,10 @@ impl HumanVoice {
         }
         self.clock += dt;
         // contact constraint on the frame computed anyway; re-apply only if a correction was made
-        let x = self.artic.x;
+        let x = self.with_resonance_bias(self.artic.x);
         self.airway.apply(&x, dt);
         if self.enforce_contacts() {
-            let x = self.artic.x;
+            let x = self.with_resonance_bias(self.artic.x);
             self.airway.reapply(&x);
         }
         self.airway.net.begin_block(self.ctrl_every);

@@ -6,8 +6,9 @@
 
 use crate::airway::network::{AirwayNetwork, Area, NoiseSpec, PortSpec, Tube, TubeSpec};
 use crate::anatomy::human::{HumanArtic, HumanBody, HumanFrame, HumanVocalTract};
-use crate::math::{PI, exp, js_max, js_min, js_round, smoothstep as smooth, sqrt};
+use crate::math::{PI, clamp, exp, js_max, js_min, js_round, smoothstep as smooth, sqrt};
 use crate::physics::{C_SOUND, CM_H2O, RHO, WALL_NASAL, WALL_SOFT, WALL_TRACHEA};
+use serde::{Deserialize, Serialize};
 
 /// The teeth source's band tops out at f = St·u/δ, the jet's speed and eddy size where it meets the
 /// teeth. St is of order 1 for a near-circular jet such as /s/ or /ʃ/ (Krane 2005, JASA 118, eq. 13),
@@ -38,6 +39,52 @@ pub struct NoiseGains {
     pub teeth: f64,
 }
 
+/// Speaker-specific bilateral piriform fossae configuration (Dang & Honda 1997).
+/// Lengths and cross-sectional areas are physical CGS dimensions (cm, cm²).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiriformConfig {
+    /// Left piriform fossa length (cm), physiological range 0.6..2.6.
+    pub left_len_cm: f64,
+    /// Right piriform fossa length (cm), physiological range 0.6..2.6.
+    pub right_len_cm: f64,
+    /// Left piriform fossa cross-sectional area (cm²), physiological range 0.08..1.20.
+    pub left_area_cm2: f64,
+    /// Right piriform fossa cross-sectional area (cm²), physiological range 0.08..1.20.
+    pub right_area_cm2: f64,
+    /// Attachment height above the glottis along the pharynx (cm), physiological range 1.5..3.5.
+    pub tap_cm: f64,
+    /// Mucosal damping multiplier on wall resistance and boundary-layer viscosity (0.5..6.0).
+    pub damping: f64,
+}
+
+impl PiriformConfig {
+    /// Body-scaled defaults matching the baseline single fossa's total area (0.9·k²) and length (2.0·k).
+    pub fn for_body(body: HumanBody) -> Self {
+        let k = body.scale;
+        PiriformConfig {
+            left_len_cm: 2.0 * k,
+            right_len_cm: 2.0 * k,
+            left_area_cm2: 0.45 * k * k,
+            right_area_cm2: 0.45 * k * k,
+            tap_cm: 2.6 * k,
+            damping: 1.0,
+        }
+    }
+
+    /// Clamp all fields to safe physiological bounds.
+    pub fn clamped(self) -> Self {
+        PiriformConfig {
+            left_len_cm: clamp(self.left_len_cm, 0.6, 2.6),
+            right_len_cm: clamp(self.right_len_cm, 0.6, 2.6),
+            left_area_cm2: clamp(self.left_area_cm2, 0.08, 1.20),
+            right_area_cm2: clamp(self.right_area_cm2, 0.08, 1.20),
+            tap_cm: clamp(self.tap_cm, 1.5, 3.5),
+            damping: clamp(self.damping, 0.5, 6.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HumanAirway {
     pub net: AirwayNetwork,
@@ -47,7 +94,12 @@ pub struct HumanAirway {
     pub pharynx: Tube,
     pub oral: Tube,
     pub nasal: Tube,
+    /// Single (baseline) or left (paired asymmetric) piriform fossa side-branch.
     pub fossa: Tube,
+    /// Right piriform fossa side-branch when bilateral asymmetric piriform fossae are enabled.
+    pub fossa_right: Option<Tube>,
+    /// Active bilateral piriform configuration, if any.
+    pub piriform: Option<PiriformConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -103,12 +155,20 @@ pub struct HumanAirway {
 }
 
 impl HumanAirway {
-    /// `fs`: internal sample rate (Hz).
+    /// `fs`: internal sample rate (Hz). Uses the baseline single-tube piriform fossa topology.
     pub fn new(fs: f64, body: HumanBody) -> Self {
+        Self::new_with_piriform(fs, body, None)
+    }
+
+    /// `fs`: internal sample rate (Hz). When `piriform` is `Some(cfg)`, builds paired asymmetric
+    /// left/right piriform fossae (Dang & Honda 1997) with speaker-specific lengths, areas,
+    /// pharyngeal tap height, and mucosal damping; `None` preserves the baseline single fossa.
+    pub fn new_with_piriform(fs: f64, body: HumanBody, piriform: Option<PiriformConfig>) -> Self {
         let k = body.scale;
         let tract = HumanVocalTract::new(body);
         let mut net = AirwayNetwork::new(fs);
         let dx_min = (C_SOUND / fs) / 0.93;
+        let dx_stable = (C_SOUND / fs) / 0.97;
         // node counts from the shortest expected lengths (larynx raised, lips retracted)
         let ph_min_len = 8.7 * k * (0.55 + 0.45 * body.pharynx) - 1.6 * k;
         let or_min_len = 8.3 * k - 1.0 * k;
@@ -137,10 +197,33 @@ impl HumanAirway {
             })
             .collect();
         let nasal = net.add_tube(TubeSpec::new("nasal", n_na, na_len, Area::Profile(na_areas)).wall(Some(WALL_NASAL)).perimeter(3.2).viscous(2.5));
-        // three sections where they fit the time step: a child's 1.5 cm fossa in a 64 kHz airway
-        // (a 16 or 32 kHz device) had 0.49 cm sections, Courant number 1.09, and the voice rang 3x loud
-        let n_fo = js_max(1.0, js_min(3.0, (2.0 * k / dx_min).floor())) as usize;
-        let fossa = net.add_tube(TubeSpec::new("piriform", n_fo, 2.0 * k, Area::Uniform(0.9 * k * k)).wall(Some(WALL_SOFT)).perimeter(1.3));
+        let piriform = piriform.map(PiriformConfig::clamped);
+        let (fossa, fossa_right) = if let Some(cfg) = piriform {
+            let mut wall_fo = WALL_SOFT;
+            wall_fo.resistance *= cfg.damping;
+            let add_fossa = |net: &mut AirwayNetwork, name: &str, len_cm: f64, area_cm2: f64| -> Tube {
+                let n_fo = js_max(1.0, js_min(4.0, (len_cm / dx_min).floor())) as usize;
+                // Keep Courant number <= 0.97 even at low internal sample rates and short lengths.
+                // If a 1-section fossa must stretch to dx_stable, preserve cavity volume V = A*L.
+                let sim_len = js_max(len_cm, n_fo as f64 * dx_stable);
+                let sim_area = if sim_len > len_cm { area_cm2 * (len_cm / sim_len) } else { area_cm2 };
+                net.add_tube(
+                    TubeSpec::new(name, n_fo, sim_len, Area::Uniform(sim_area))
+                        .wall(Some(wall_fo))
+                        .perimeter(1.3)
+                        .viscous(cfg.damping),
+                )
+            };
+            let fl = add_fossa(&mut net, "piriform_left", cfg.left_len_cm, cfg.left_area_cm2);
+            let fr = add_fossa(&mut net, "piriform_right", cfg.right_len_cm, cfg.right_area_cm2);
+            (fl, Some(fr))
+        } else {
+            // three sections where they fit the time step: a child's 1.5 cm fossa in a 64 kHz airway
+            // (a 16 or 32 kHz device) had 0.49 cm sections, Courant number 1.09, and the voice rang 3x loud
+            let n_fo = js_max(1.0, js_min(3.0, (2.0 * k / dx_min).floor())) as usize;
+            let fossa = net.add_tube(TubeSpec::new("piriform", n_fo, 2.0 * k, Area::Uniform(0.9 * k * k)).wall(Some(WALL_SOFT)).perimeter(1.3));
+            (fossa, None)
+        };
 
         let lungs = net.add_pressure_node("lungs");
         let tr_a = 2.5 * k * k;
@@ -153,9 +236,18 @@ impl HumanAirway {
         let glottis_port = net.add_port(trachea.last_node(), pharynx.first_node(), PortSpec::new(0.0, 0.3 * k).kinetic(0.37, 1.0).slit(1.4 * k));
         net.connect(pharynx.last_node(), oral.first_node());
         let velum_port = net.add_port(pharynx.last_node(), nasal.first_node(), PortSpec::new(0.0, 1.0 * k).kinetic(0.3, 0.8));
-        // piriform fossae branch off ≈2.6 cm above the glottis
-        let fossa_node = pharynx.node(((n_ph - 1) as f64).min(js_round((2.6 / 8.8) * n_ph as f64)) as usize);
-        net.connect(fossa_node, fossa.first_node());
+        if let (Some(cfg), Some(fr)) = (piriform, fossa_right) {
+            let ph_ref = 8.8 * k * (0.55 + 0.45 * body.pharynx);
+            let max_idx = (n_ph.saturating_sub(2)).max(1) as f64;
+            let tap_idx = clamp(js_round((cfg.tap_cm / ph_ref) * n_ph as f64), 1.0, max_idx) as usize;
+            let fossa_node = pharynx.node(tap_idx);
+            net.connect(fossa_node, fossa.first_node());
+            net.connect(fossa_node, fr.first_node());
+        } else {
+            // piriform fossae branch off ≈2.6 cm above the glottis
+            let fossa_node = pharynx.node(((n_ph - 1) as f64).min(js_round((2.6 / 8.8) * n_ph as f64)) as usize);
+            net.connect(fossa_node, fossa.first_node());
+        }
         // maxillary sinus (Helmholtz) on the nasal cavity
         let sinus = net.add_cavity("sinus", 14.0 * k * k * k, None);
         net.add_port(nasal.node(js_round(n_na as f64 * 0.45) as usize), sinus, PortSpec::new(0.12 * k * k, 0.5 * k).kinetic(0.0, 0.0).no_half_sections());
@@ -171,6 +263,8 @@ impl HumanAirway {
             oral,
             nasal,
             fossa,
+            fossa_right,
+            piriform,
             lungs,
             lung_port,
             lung_port_excess,
@@ -188,7 +282,7 @@ impl HumanAirway {
             frame: None,
             ph_len: 8.8,
             or_len: 8.3,
-            dx_stable: (C_SOUND / fs) / 0.97,
+            dx_stable,
             noise_gain: NoiseGains { glottis: 3.2e-6, constriction: 1.364e-6, teeth: 3.0e-6 },
             max_area_rate: 45.0,
             area_rate_gain: 40.0,

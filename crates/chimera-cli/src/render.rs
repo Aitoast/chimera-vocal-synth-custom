@@ -26,7 +26,8 @@ use chimera::phonetics::mandarin::{MandarinLexicon, is_han};
 use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
-use chimera::voice::human_voice::{HumanVoice, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
+use chimera::voice::human_airway::PiriformConfig;
+use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
 
@@ -560,7 +561,7 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
     let input = a.first().ok_or("render notes <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele]")?;
     let out_name = wav_name(arg(a, 1, "out/notes"));
     let body_name = arg(a, 2, "male");
-    let b = body(body_name)?;
+    let mut b = body(body_name)?;
     let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
     let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{input}: {e}"))?;
     let bpm = j["bpm"].as_f64().ok_or("bpm missing")?;
@@ -582,9 +583,59 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         return Err(format!("{} syllables for {sounding} notes: {}", syl.len(),
             syl.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")));
     }
+    if let Some(cb) = j.get("body").and_then(|v| v.as_object()) {
+        if let Some(x) = cb.get("scale").and_then(|v| v.as_f64()) {
+            b.scale = x.clamp(0.62, 1.25);
+        }
+        if let Some(x) = cb.get("pharynx").and_then(|v| v.as_f64()) {
+            b.pharynx = x.clamp(0.68, 1.25);
+        }
+        if let Some(x) = cb.get("tongue_radius").and_then(|v| v.as_f64()) {
+            b.tongue_radius = x.clamp(1.85, 2.55);
+        }
+        if let Some(x) = cb.get("lip_width").and_then(|v| v.as_f64()) {
+            b.lip_width = x.clamp(3.4, 5.4);
+        }
+        if let Some(x) = cb.get("fold_length").and_then(|v| v.as_f64()) {
+            b.fold_length = x.clamp(0.28, 1.35);
+        }
+        if let Some(x) = cb.get("open_phase").and_then(|v| v.as_f64()) {
+            b.open_phase = x.clamp(0.0, 0.35);
+        }
+        println!(
+            "custom body: scale={} pharynx={} fold_length={} open_phase={}",
+            fixed(b.scale, 3),
+            fixed(b.pharynx, 3),
+            fixed(b.fold_length, 3),
+            fixed(b.open_phase, 3)
+        );
+    }
     let t0 = j["t0"].as_f64().unwrap_or(0.3);
     let beat = 60.0 / bpm;
-    let mut v = HumanVoice::new(FS, b, 2);
+    let oversample = if b.scale < 0.78 { 3 } else { 2 };
+    let piriform = j.get("piriform").and_then(|val| val.as_object()).map(|pf| {
+        let def = PiriformConfig::for_body(b);
+        let cfg = PiriformConfig {
+            left_len_cm: pf.get("left_len_cm").and_then(|x| x.as_f64()).unwrap_or(def.left_len_cm),
+            right_len_cm: pf.get("right_len_cm").and_then(|x| x.as_f64()).unwrap_or(def.right_len_cm),
+            left_area_cm2: pf.get("left_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.left_area_cm2),
+            right_area_cm2: pf.get("right_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.right_area_cm2),
+            tap_cm: pf.get("tap_cm").and_then(|x| x.as_f64()).unwrap_or(def.tap_cm),
+            damping: pf.get("damping").and_then(|x| x.as_f64()).unwrap_or(def.damping),
+        }
+        .clamped();
+        println!(
+            "custom piriform: L=({} cm, {} cm2) R=({} cm, {} cm2) tap={} cm damping={}",
+            fixed(cfg.left_len_cm, 3),
+            fixed(cfg.left_area_cm2, 3),
+            fixed(cfg.right_len_cm, 3),
+            fixed(cfg.right_area_cm2, 3),
+            fixed(cfg.tap_cm, 2),
+            fixed(cfg.damping, 2),
+        );
+        cfg
+    });
+    let mut v = HumanVoice::new_with_piriform(FS, b, oversample, piriform);
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];
     v.set_source(&SourcePatch {
@@ -597,8 +648,40 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         fry: src["fry"].as_f64(),
         vibrato_rate: src["vibrato_rate"].as_f64(),
         glide: src["glide"].as_f64(),
+        brightness: src["brightness"].as_f64(),
+        drift: src["drift"].as_f64(),
         ..Default::default()
     });
+    if let Some(res) = j.get("resonance").and_then(|val| val.as_object()) {
+        let bias = ResonanceBias {
+            velum: res.get("velum").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 0.45),
+            larynx: res.get("larynx").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(-1.2, 1.2),
+            epilarynx: res.get("epilarynx").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 0.85),
+            ventricular: res.get("ventricular").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 0.6),
+            lip_width: res.get("lip_width").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(-0.35, 0.35),
+        };
+        v.set_resonance_bias(bias);
+        println!(
+            "custom resonance: velum={} larynx={} epilarynx={} ventricular={} lip_width={}",
+            fixed(bias.velum, 3),
+            fixed(bias.larynx, 2),
+            fixed(bias.epilarynx, 2),
+            fixed(bias.ventricular, 2),
+            fixed(bias.lip_width, 2)
+        );
+    }
+    if let Some(gl) = j.get("glottis").and_then(|val| val.as_object()) {
+        let ov = GlottisOverride {
+            open_quotient: gl.get("open_quotient").and_then(|x| x.as_f64()),
+            skew: gl.get("skew").and_then(|x| x.as_f64()),
+            closure_sharpness: gl.get("closure_sharpness").and_then(|x| x.as_f64()),
+            jitter: gl.get("jitter").and_then(|x| x.as_f64()),
+            shimmer: gl.get("shimmer").and_then(|x| x.as_f64()),
+            drift: gl.get("drift").and_then(|x| x.as_f64()),
+        };
+        v.set_glottis_override(ov);
+        println!("custom glottis: {:?}", ov);
+    }
     let (mut t, mut k, mut end) = (t0, 0usize, 0.0f64);
     let mut phrase: Vec<SungNote> = Vec::new();
     let mut start = t;
