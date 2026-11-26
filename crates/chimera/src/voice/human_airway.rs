@@ -6,7 +6,7 @@
 
 use crate::airway::network::{AirwayNetwork, Area, NoiseSpec, PortSpec, Tube, TubeSpec};
 use crate::anatomy::human::{HumanArtic, HumanBody, HumanFrame, HumanVocalTract};
-use crate::math::{PI, clamp, exp, js_max, js_min, js_round, smoothstep as smooth, sqrt};
+use crate::math::{PI, cbrt, clamp, exp, js_max, js_min, js_round, smoothstep as smooth, sqrt};
 use crate::physics::{C_SOUND, CM_H2O, RHO, WALL_NASAL, WALL_SOFT, WALL_TRACHEA};
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,65 @@ impl PiriformConfig {
     }
 }
 
+/// Speaker-specific laryngeal ventricle (sinus of Morgagni), epiglottic vallecula, and
+/// epilaryngeal tube geometry (Takemoto et al. 2006, 2013; Story 2005).
+/// Lengths, areas, and volumes are physical CGS dimensions (cm, cm², cm³).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LarynxExtConfig {
+    /// Epilarynx length multiplier (0.55..1.35, default 1.0). Shorter tubes raise the 3-4.5 kHz ring cluster.
+    pub epilarynx_len_scale: f64,
+    /// Epilarynx baseline cross-sectional area multiplier (0.40..1.60, default 1.0).
+    pub epilarynx_area_scale: f64,
+    /// Laryngeal ventricle Helmholtz cavity volume (cm³), 0.0..1.5 (0.0 disables attachment).
+    pub ventricle_vol_cm3: f64,
+    /// Laryngeal ventricle neck area (cm²), 0.05..0.60 (default 0.20).
+    pub ventricle_neck_area_cm2: f64,
+    /// Laryngeal ventricle neck length (cm), 0.15..0.80 (default 0.35).
+    pub ventricle_neck_len_cm: f64,
+    /// Epiglottic vallecula side-branch length (cm), 0.0..1.6 (0.0 disables attachment).
+    pub vallecula_len_cm: f64,
+    /// Epiglottic vallecula cross-sectional area (cm²), 0.08..0.90 (default 0.30).
+    pub vallecula_area_cm2: f64,
+    /// Vallecula attachment height above glottis along pharynx (cm), 2.5..5.0 (default 3.6·k).
+    pub vallecula_tap_cm: f64,
+    /// Vallecula mucosal damping multiplier on wall resistance & viscosity (0.5..5.0, default 1.8).
+    pub vallecula_damping: f64,
+}
+
+impl LarynxExtConfig {
+    /// Neutral defaults: baseline epilarynx geometry, ventricle & vallecula unattached (0.0).
+    pub fn for_body(body: HumanBody) -> Self {
+        let k = body.scale;
+        LarynxExtConfig {
+            epilarynx_len_scale: 1.0,
+            epilarynx_area_scale: 1.0,
+            ventricle_vol_cm3: 0.0,
+            ventricle_neck_area_cm2: 0.20,
+            ventricle_neck_len_cm: 0.35,
+            vallecula_len_cm: 0.0,
+            vallecula_area_cm2: 0.30,
+            vallecula_tap_cm: 3.6 * k,
+            vallecula_damping: 1.8,
+        }
+    }
+
+    /// Clamp all fields to safe physiological bounds.
+    pub fn clamped(self) -> Self {
+        LarynxExtConfig {
+            epilarynx_len_scale: clamp(self.epilarynx_len_scale, 0.55, 1.35),
+            epilarynx_area_scale: clamp(self.epilarynx_area_scale, 0.40, 1.60),
+            ventricle_vol_cm3: clamp(self.ventricle_vol_cm3, 0.0, 1.5),
+            ventricle_neck_area_cm2: clamp(self.ventricle_neck_area_cm2, 0.05, 0.60),
+            ventricle_neck_len_cm: clamp(self.ventricle_neck_len_cm, 0.15, 0.80),
+            vallecula_len_cm: clamp(self.vallecula_len_cm, 0.0, 1.6),
+            vallecula_area_cm2: clamp(self.vallecula_area_cm2, 0.08, 0.90),
+            vallecula_tap_cm: clamp(self.vallecula_tap_cm, 2.5, 5.0),
+            vallecula_damping: clamp(self.vallecula_damping, 0.5, 5.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HumanAirway {
     pub net: AirwayNetwork,
@@ -100,6 +159,12 @@ pub struct HumanAirway {
     pub fossa_right: Option<Tube>,
     /// Active bilateral piriform configuration, if any.
     pub piriform: Option<PiriformConfig>,
+    /// Laryngeal ventricle Helmholtz side-cavity node, if enabled.
+    pub ventricle: Option<usize>,
+    /// Epiglottic vallecula side-branch tube, if enabled.
+    pub vallecula: Option<Tube>,
+    /// Active laryngeal extension configuration, if any.
+    pub larynx_ext: Option<LarynxExtConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -157,15 +222,25 @@ pub struct HumanAirway {
 impl HumanAirway {
     /// `fs`: internal sample rate (Hz). Uses the baseline single-tube piriform fossa topology.
     pub fn new(fs: f64, body: HumanBody) -> Self {
-        Self::new_with_piriform(fs, body, None)
+        Self::new_with_extensions(fs, body, None, None)
     }
 
     /// `fs`: internal sample rate (Hz). When `piriform` is `Some(cfg)`, builds paired asymmetric
-    /// left/right piriform fossae (Dang & Honda 1997) with speaker-specific lengths, areas,
-    /// pharyngeal tap height, and mucosal damping; `None` preserves the baseline single fossa.
+    /// left/right piriform fossae (Dang & Honda 1997); `None` preserves the baseline single fossa.
     pub fn new_with_piriform(fs: f64, body: HumanBody, piriform: Option<PiriformConfig>) -> Self {
+        Self::new_with_extensions(fs, body, piriform, None)
+    }
+
+    /// `fs`: internal sample rate (Hz) with optional bilateral piriform fossae and laryngeal
+    /// extensions (epilarynx geometry, laryngeal ventricle Helmholtz cavity, vallecula branch).
+    pub fn new_with_extensions(fs: f64, body: HumanBody, piriform: Option<PiriformConfig>, larynx_ext: Option<LarynxExtConfig>) -> Self {
         let k = body.scale;
-        let tract = HumanVocalTract::new(body);
+        let larynx_ext = larynx_ext.map(LarynxExtConfig::clamped);
+        let mut tract = HumanVocalTract::new(body);
+        if let Some(lex) = larynx_ext {
+            tract.epilarynx_len_scale = lex.epilarynx_len_scale;
+            tract.epilarynx_area_scale = lex.epilarynx_area_scale;
+        }
         let mut net = AirwayNetwork::new(fs);
         let dx_min = (C_SOUND / fs) / 0.93;
         let dx_stable = (C_SOUND / fs) / 0.97;
@@ -248,6 +323,51 @@ impl HumanAirway {
             let fossa_node = pharynx.node(((n_ph - 1) as f64).min(js_round((2.6 / 8.8) * n_ph as f64)) as usize);
             net.connect(fossa_node, fossa.first_node());
         }
+        // Optional laryngeal extensions: laryngeal ventricle (sinus of Morgagni) & epiglottic vallecula
+        let (ventricle, vallecula) = if let Some(lex) = larynx_ext {
+            let vent_node = if lex.ventricle_vol_cm3 >= 0.01 {
+                let vol = lex.ventricle_vol_cm3;
+                // Keep 1-node cavity dx >= dx_stable for CFL safety while preserving exact volume V = A*L
+                let cav_len = js_max(cbrt(vol), dx_stable);
+                let cav_area = vol / cav_len;
+                let vent_tube = net.add_tube(TubeSpec::new("ventricle", 1, cav_len, Area::Uniform(cav_area)).wall(Some(WALL_SOFT)).perimeter(1.2));
+                // Helmholtz leapfrog stability guard: T^2 * omega_H^2 <= 1.44 (f_H <= 0.19 * fs)
+                let l_min_stable = (C_SOUND * C_SOUND * lex.ventricle_neck_area_cm2) / (1.44 * fs * fs * vol);
+                let neck_len_eff = js_max(lex.ventricle_neck_len_cm, l_min_stable);
+                net.add_port(
+                    pharynx.node(0),
+                    vent_tube.first_node(),
+                    PortSpec::new(lex.ventricle_neck_area_cm2, neck_len_eff).kinetic(0.0, 0.0).no_half_sections(),
+                );
+                Some(vent_tube.first_node())
+            } else {
+                None
+            };
+            let val_tube = if lex.vallecula_len_cm >= 0.05 {
+                let len_cm = lex.vallecula_len_cm;
+                let n_va = js_max(1.0, js_min(4.0, (len_cm / dx_min).floor())) as usize;
+                let sim_len = js_max(len_cm, n_va as f64 * dx_stable);
+                let sim_area = if sim_len > len_cm { lex.vallecula_area_cm2 * (len_cm / sim_len) } else { lex.vallecula_area_cm2 };
+                let mut wall_va = WALL_SOFT;
+                wall_va.resistance *= lex.vallecula_damping;
+                let vt = net.add_tube(
+                    TubeSpec::new("vallecula", n_va, sim_len, Area::Uniform(sim_area))
+                        .wall(Some(wall_va))
+                        .perimeter(1.3)
+                        .viscous(lex.vallecula_damping),
+                );
+                let ph_ref = 8.8 * k * (0.55 + 0.45 * body.pharynx);
+                let max_idx = (n_ph.saturating_sub(2)).max(1) as f64;
+                let tap_idx = clamp(js_round((lex.vallecula_tap_cm / ph_ref) * n_ph as f64), 1.0, max_idx) as usize;
+                net.connect(pharynx.node(tap_idx), vt.first_node());
+                Some(vt)
+            } else {
+                None
+            };
+            (vent_node, val_tube)
+        } else {
+            (None, None)
+        };
         // maxillary sinus (Helmholtz) on the nasal cavity
         let sinus = net.add_cavity("sinus", 14.0 * k * k * k, None);
         net.add_port(nasal.node(js_round(n_na as f64 * 0.45) as usize), sinus, PortSpec::new(0.12 * k * k, 0.5 * k).kinetic(0.0, 0.0).no_half_sections());
@@ -265,6 +385,9 @@ impl HumanAirway {
             fossa,
             fossa_right,
             piriform,
+            ventricle,
+            vallecula,
+            larynx_ext,
             lungs,
             lung_port,
             lung_port_excess,

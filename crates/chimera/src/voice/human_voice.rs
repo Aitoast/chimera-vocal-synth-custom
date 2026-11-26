@@ -2,7 +2,7 @@
 //! oversampled internal rate and decimated. The same code renders in real time (the browser's
 //! AudioWorklet, a DAW's audio thread) and offline, sample for sample.
 
-use super::human_airway::{HumanAirway, PiriformConfig};
+use super::human_airway::{HumanAirway, LarynxExtConfig, PiriformConfig};
 use crate::airway::decimator::Decimator;
 use crate::anatomy::geom::Vec2;
 use crate::anatomy::human::{ArticKey, ArticPatch, BODY_MALE, HumanBody, N_ARTIC};
@@ -259,14 +259,26 @@ pub fn oversample_for(fs_out: f64) -> usize {
 impl HumanVoice {
     /// A voice rendering at `fs_out`, simulating at `fs_out · oversample`.
     pub fn new(fs_out: f64, body: HumanBody, oversample: usize) -> Self {
-        Self::new_with_piriform(fs_out, body, oversample, None)
+        Self::new_with_extensions(fs_out, body, oversample, None, None)
     }
 
     /// A voice rendering at `fs_out` with optional bilateral asymmetric piriform fossae.
     pub fn new_with_piriform(fs_out: f64, body: HumanBody, oversample: usize, piriform: Option<PiriformConfig>) -> Self {
+        Self::new_with_extensions(fs_out, body, oversample, piriform, None)
+    }
+
+    /// A voice rendering at `fs_out` with optional bilateral piriform fossae and laryngeal
+    /// extensions (epilarynx length/area, laryngeal ventricle, epiglottic vallecula).
+    pub fn new_with_extensions(
+        fs_out: f64,
+        body: HumanBody,
+        oversample: usize,
+        piriform: Option<PiriformConfig>,
+        larynx_ext: Option<LarynxExtConfig>,
+    ) -> Self {
         let m = oversample;
         let fs = fs_out * m as f64;
-        let airway = HumanAirway::new_with_piriform(fs, body, piriform);
+        let airway = HumanAirway::new_with_extensions(fs, body, piriform, larynx_ext);
         let n_tract = airway.n_ph + airway.n_or;
         let mut v = HumanVoice {
             fs_out,

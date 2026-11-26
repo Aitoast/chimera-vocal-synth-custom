@@ -26,7 +26,7 @@ use chimera::phonetics::mandarin::{MandarinLexicon, is_han};
 use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
-use chimera::voice::human_airway::PiriformConfig;
+use chimera::voice::human_airway::{LarynxExtConfig, PiriformConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -635,7 +635,35 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
-    let mut v = HumanVoice::new_with_piriform(FS, b, oversample, piriform);
+    let larynx_ext = j.get("larynx_ext").and_then(|val| val.as_object()).map(|lx| {
+        let def = LarynxExtConfig::for_body(b);
+        let cfg = LarynxExtConfig {
+            epilarynx_len_scale: lx.get("epilarynx_len_scale").and_then(|x| x.as_f64()).unwrap_or(def.epilarynx_len_scale),
+            epilarynx_area_scale: lx.get("epilarynx_area_scale").and_then(|x| x.as_f64()).unwrap_or(def.epilarynx_area_scale),
+            ventricle_vol_cm3: lx.get("ventricle_vol_cm3").and_then(|x| x.as_f64()).unwrap_or(def.ventricle_vol_cm3),
+            ventricle_neck_area_cm2: lx.get("ventricle_neck_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.ventricle_neck_area_cm2),
+            ventricle_neck_len_cm: lx.get("ventricle_neck_len_cm").and_then(|x| x.as_f64()).unwrap_or(def.ventricle_neck_len_cm),
+            vallecula_len_cm: lx.get("vallecula_len_cm").and_then(|x| x.as_f64()).unwrap_or(def.vallecula_len_cm),
+            vallecula_area_cm2: lx.get("vallecula_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.vallecula_area_cm2),
+            vallecula_tap_cm: lx.get("vallecula_tap_cm").and_then(|x| x.as_f64()).unwrap_or(def.vallecula_tap_cm),
+            vallecula_damping: lx.get("vallecula_damping").and_then(|x| x.as_f64()).unwrap_or(def.vallecula_damping),
+        }
+        .clamped();
+        println!(
+            "custom larynx_ext: epi=({}x len, {}x area) vent=({} cm3, {} cm2, {} cm) val=({} cm, {} cm2, tap={} cm, damp={})",
+            fixed(cfg.epilarynx_len_scale, 3),
+            fixed(cfg.epilarynx_area_scale, 3),
+            fixed(cfg.ventricle_vol_cm3, 3),
+            fixed(cfg.ventricle_neck_area_cm2, 3),
+            fixed(cfg.ventricle_neck_len_cm, 3),
+            fixed(cfg.vallecula_len_cm, 3),
+            fixed(cfg.vallecula_area_cm2, 3),
+            fixed(cfg.vallecula_tap_cm, 2),
+            fixed(cfg.vallecula_damping, 2),
+        );
+        cfg
+    });
+    let mut v = HumanVoice::new_with_extensions(FS, b, oversample, piriform, larynx_ext);
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];
     v.set_source(&SourcePatch {

@@ -649,6 +649,10 @@ pub struct HumanVocalTract {
     pub contact_tip_n: Vec2,
     pub contact_body_n: Vec2,
     pub area_law: AreaLaw,
+    /// speaker-specific epilarynx tube length multiplier (default 1.0, range 0.55..1.35)
+    pub epilarynx_len_scale: f64,
+    /// speaker-specific epilarynx cross-sectional area multiplier (default 1.0, range 0.40..1.60)
+    pub epilarynx_area_scale: f64,
 }
 
 impl HumanVocalTract {
@@ -669,6 +673,8 @@ impl HumanVocalTract {
             contact_tip_n: v(0.0, -1.0),
             contact_body_n: v(0.0, -1.0),
             area_law: AreaLaw { pharynx: (2.0, 1.4), oral: (2.6, 1.4), front: (2.0, 1.4), ahead: (1.6, 1.4) },
+            epilarynx_len_scale: 1.0,
+            epilarynx_area_scale: 1.0,
         };
         let p = |x: f64, y: f64| t.p(x, y);
         // posterior pharyngeal wall, bottom → top (curving forward into nasopharynx roof)
@@ -827,7 +833,9 @@ impl HumanVocalTract {
         let b = this.p(a.tb_x, a.tb_y);
         let b0 = this.p(NEUTRAL.tb_x, NEUTRAL.tb_y);
         let vallecula = add(this.p(0.75, 3.3), v(0.45 * (b.x - b0.x) + a.root * k, 0.3 * (b.y - b0.y) + 0.55 * lar));
-        let epi_base = add(this.p(0.3, 2.4), v(0.0, lar));
+        let epi_len_scale = self.epilarynx_len_scale;
+        let epi_base_y = if epi_len_scale == 1.0 { 2.4 } else { 2.4 * epi_len_scale };
+        let epi_base = add(this.p(0.3, epi_base_y), v(0.0, lar));
         let epi_tip = add(this.p(0.0, 4.5), v(0.35 * (vallecula.x - 0.75 * k), lar * 0.8 + 0.15 * (b.y - b0.y)));
         let th_b = 200.0 * DEG;
         let p_b = polar(b, r, th_b);
@@ -935,7 +943,9 @@ impl HumanVocalTract {
         // ---- grid
         let grid = &mut f.grid;
         grid.clear();
-        let y_epi_top = glottis.y + 2.4 * k * self.body.pharynx;
+        let epi_len_base = 2.4 * k * self.body.pharynx;
+        let epi_len = if epi_len_scale == 1.0 { epi_len_base } else { epi_len_base * epi_len_scale };
+        let y_epi_top = if epi_len_scale == 1.0 { glottis.y + epi_len_base } else { js_min(glottis.y + epi_len, self.polar_c.y - 0.5 * k) };
         let y_phar_top = self.polar_c.y;
         let n_ph = 12usize;
         let mut split_index: i32 = -1;
@@ -1220,7 +1230,6 @@ impl HumanVocalTract {
         }
 
         // ---- centreline s
-        let epi_len = 2.4 * k * self.body.pharynx;
         let mut s = epi_len;
         for i in 0..grid.len() {
             if i > 0 {
@@ -1295,7 +1304,8 @@ impl HumanVocalTract {
                 area = lerp(f(u0 - r), f(u0 + r), (u - (u0 - r)) / (2.0 * r));
             }
         }
-        area * self.k * self.k
+        let out = area * self.k * self.k;
+        if self.epilarynx_area_scale == 1.0 { out } else { out * self.epilarynx_area_scale }
     }
 
     /// Resample the tract into two uniform tubes (pharynx: glottis→velum, oral: velum→lips).
@@ -1303,7 +1313,8 @@ impl HumanVocalTract {
     /// exact closures). Returns (phLen, orLen).
     #[allow(clippy::too_many_arguments)]
     pub fn resample(&self, a: &HumanArtic, f: &HumanFrame, out_ph: &mut [f64], out_or: &mut [f64], min_ph: Option<&mut [f64]>, min_or: Option<&mut [f64]>) -> (f64, f64) {
-        let epi_len = 2.4 * self.k * self.body.pharynx;
+        let epi_len_base = 2.4 * self.k * self.body.pharynx;
+        let epi_len = if self.epilarynx_len_scale == 1.0 { epi_len_base } else { epi_len_base * self.epilarynx_len_scale };
         let g = &f.grid;
         // the epilarynx's last few millimetres flare into the pharynx (no step at its top)
         let flare = 0.1 * epi_len;
