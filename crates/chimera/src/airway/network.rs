@@ -186,15 +186,21 @@ pub struct NoiseSpec {
     pub gain: f64,
     pub lowpass_hz: f64,
     pub highpass_hz: f64,
+    /// if true, multiply instantaneous amplitude by `AirwayNetwork::glottis_noise_mod`
+    pub phase_modulated: bool,
 }
 
 impl NoiseSpec {
     pub fn new(src: usize, fwd: usize, bwd: usize, gain: f64) -> Self {
-        NoiseSpec { src, fwd, bwd, gain, lowpass_hz: 7000.0, highpass_hz: 400.0 }
+        NoiseSpec { src, fwd, bwd, gain, lowpass_hz: 7000.0, highpass_hz: 400.0, phase_modulated: false }
     }
     pub fn band(mut self, lowpass_hz: f64, highpass_hz: f64) -> Self {
         self.lowpass_hz = lowpass_hz;
         self.highpass_hz = highpass_hz;
+        self
+    }
+    pub fn phase_modulated(mut self, enabled: bool) -> Self {
+        self.phase_modulated = enabled;
         self
     }
 }
@@ -205,6 +211,7 @@ pub struct NoiseSource {
     pub fwd: usize,
     pub bwd: usize,
     pub gain: f64,
+    pub phase_modulated: bool,
     // band-shaping filter state
     hp: f64,
     lp1: f64,
@@ -339,6 +346,8 @@ pub struct AirwayNetwork {
     pub viscous_omega: f64,
     /// scale on turbulence noise gain
     pub noise_scale: f64,
+    /// per-sample pitch-synchronous modulation multiplier for phase-modulated glottal jet noise (default 1.0)
+    pub glottis_noise_mod: f64,
     /// last output sample (radiated pressure derivative)
     pub out: f64,
 }
@@ -433,6 +442,7 @@ impl AirwayNetwork {
             viscous_scale: 1.0,
             viscous_omega: 2.0 * PI * 700.0,
             noise_scale: 1.0,
+            glottis_noise_mod: 1.0,
             out: 0.0,
         }
     }
@@ -791,6 +801,7 @@ impl AirwayNetwork {
                 fwd: s.fwd,
                 bwd: s.bwd,
                 gain: s.gain,
+                phase_modulated: s.phase_modulated,
                 hp: prev.map_or(0.0, |p| p.hp),
                 lp1: prev.map_or(0.0, |p| p.lp1),
                 lp2: prev.map_or(0.0, |p| p.lp2),
@@ -1167,6 +1178,9 @@ impl AirwayNetwork {
                 if re > RE_CRIT {
                     let x = re * re - RE_CRIT * RE_CRIT;
                     amp = (s.gain * scale * x) / (1.0 + x / sat); // bounded growth at very high Re
+                    if s.phase_modulated {
+                        amp *= self.glottis_noise_mod;
+                    }
                 }
             }
             // white → high-pass (1st order) → 2nd-order low-pass

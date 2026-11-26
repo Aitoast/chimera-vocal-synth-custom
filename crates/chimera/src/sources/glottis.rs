@@ -7,8 +7,66 @@
 //!  - transglottal pressure must exceed the phonation threshold (≈2–3 cmH₂O),
 //!  - wide abduction (voiceless consonants, /h/) stops vibration.
 
-use crate::math::{Drift, PI, Rng, TAU, clamp, cos, exp, js_max, js_min, pow, sin, smoothstep};
+use crate::math::{Drift, PI, Rng, TAU, clamp, cos, exp, js_max, js_min, pow, sin, smoothstep, tanh};
 use crate::physics::CM_H2O;
+use serde::{Deserialize, Serialize};
+
+/// Speaker-specific vocal-fold dynamics, bilateral asymmetry, nonlinear source-tract coupling,
+/// and pitch-synchronous glottal jet vortex turbulence (Fant et al. 1985; Södersten & Lindestad 1990;
+/// Steinecke & Herzel 1995; Krane 2005; Titze 2008).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GlottisExtConfig {
+    /// Opening-phase mucosal curvature exponent (0.45..2.50, default 1.0 = legacy bit-exact).
+    pub opening_power: f64,
+    /// Closing-phase mucosal zippering / return-phase exponent (0.35..2.50, default 1.0).
+    /// < 1.0 sharpens pre-closure MFDR (lifting H1*-A3* and 4.5-7.5 kHz harmonics).
+    pub closing_power: f64,
+    /// Direct speaker posterior cartilaginous glottal chink area (cm^2, 0.0..0.08).
+    /// None preserves the breathiness-derived default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chink_cm2: Option<f64>,
+    /// Left/right vocal fold phase & amplitude asymmetry (0.0..0.25, default 0.0).
+    pub fold_asymmetry: f64,
+    /// Nonlinear Level-2 source-tract acoustic pressure coupling (0.0..1.0, default 0.0; Titze 2008).
+    pub tract_coupling: f64,
+    /// Pitch-synchronous Reynolds glottal jet turbulence gain multiplier (0.0..5.0, default 1.0).
+    pub jet_noise_gain: f64,
+    /// Glottal jet turbulence upper low-pass cutoff (Hz, 2500.0..7500.0, default 3500.0).
+    pub jet_noise_lp_hz: f64,
+    /// Pitch-synchronous vortex-shedding modulation depth across glottal phase (0.0..1.0, default 0.0).
+    pub jet_phase_mod: f64,
+}
+
+impl Default for GlottisExtConfig {
+    fn default() -> Self {
+        GlottisExtConfig {
+            opening_power: 1.0,
+            closing_power: 1.0,
+            chink_cm2: None,
+            fold_asymmetry: 0.0,
+            tract_coupling: 0.0,
+            jet_noise_gain: 1.0,
+            jet_noise_lp_hz: 3500.0,
+            jet_phase_mod: 0.0,
+        }
+    }
+}
+
+impl GlottisExtConfig {
+    pub fn clamped(self) -> Self {
+        GlottisExtConfig {
+            opening_power: clamp(self.opening_power, 0.45, 2.50),
+            closing_power: clamp(self.closing_power, 0.35, 2.50),
+            chink_cm2: self.chink_cm2.map(|c| clamp(c, 0.0, 0.08)),
+            fold_asymmetry: clamp(self.fold_asymmetry, 0.0, 0.25),
+            tract_coupling: clamp(self.tract_coupling, 0.0, 1.0),
+            jet_noise_gain: clamp(self.jet_noise_gain, 0.0, 5.0),
+            jet_noise_lp_hz: clamp(self.jet_noise_lp_hz, 2500.0, 7500.0),
+            jet_phase_mod: clamp(self.jet_phase_mod, 0.0, 1.0),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GlottisParams {
@@ -75,6 +133,8 @@ pub const DEFAULT_GLOTTIS: GlottisParams = GlottisParams {
 pub struct ParametricGlottis {
     pub fs: f64,
     pub params: GlottisParams,
+    /// Speaker-specific glottal physics extensions (Round 04; default is bit-exact legacy)
+    pub ext: GlottisExtConfig,
     phase: f64,
     cycle_amp: f64,
     cycle_period_scale: f64,
@@ -105,6 +165,13 @@ pub struct ParametricGlottis {
     closure_sm: f64,
     amp_sm: f64,
     sm_coef: f64,
+    // Round 04: bilateral asymmetry per-cycle state, cover pressure-coupling filter, vortex mod
+    asym_phase_lag: f64,
+    asym_amp_diff: f64,
+    tc_sm: f64,
+    tc_coef: f64,
+    /// instantaneous pitch-synchronous glottal jet vortex modulation multiplier (1.0 when disabled)
+    pub jet_mod: f64,
 }
 
 impl ParametricGlottis {
@@ -112,6 +179,7 @@ impl ParametricGlottis {
         ParametricGlottis {
             fs,
             params: DEFAULT_GLOTTIS,
+            ext: GlottisExtConfig::default(),
             phase: 0.0,
             cycle_amp: 1.0,
             cycle_period_scale: 1.0,
@@ -135,6 +203,11 @@ impl ParametricGlottis {
             closure_sm: 0.0,
             amp_sm: 0.0,
             sm_coef: 1.0 - exp(-1.0 / (0.004 * fs)),
+            asym_phase_lag: 0.0,
+            asym_amp_diff: 0.0,
+            tc_sm: 0.0,
+            tc_coef: 1.0 - exp(-TAU * 1800.0 / fs),
+            jet_mod: 1.0,
         }
     }
 
@@ -143,6 +216,8 @@ impl ParametricGlottis {
         self.phase = 0.0;
         self.voicing_sm = 0.0;
         self.dp_sm = 0.0;
+        self.tc_sm = 0.0;
+        self.jet_mod = 1.0;
     }
 
     /// Advance one sample. `dp` is the instantaneous transglottal pressure (p_sub − p_supra).
@@ -199,6 +274,11 @@ impl ParametricGlottis {
             self.cycle_period_scale = 1.0 + p.jitter * self.rng.gauss() + p.diplophonia * 0.08 * alt + chaos_p;
             self.cycle_period_scale = clamp(self.cycle_period_scale, 0.55, 1.8);
             self.cycle_amp = js_max(0.12, 1.0 + p.shimmer * self.rng.gauss() - p.diplophonia * 0.35 * (if alt > 0.0 { 1.0 } else { 0.0 }) + chaos_a);
+            if self.ext.fold_asymmetry > 0.0 {
+                let asym = self.ext.fold_asymmetry;
+                self.asym_phase_lag = clamp(asym * (0.14 + 0.06 * clamp(self.rng.gauss(), -1.5, 1.5)), 0.0, 0.08);
+                self.asym_amp_diff = clamp(asym * 0.35 * self.rng.gauss(), -0.25, 0.25);
+            }
         }
 
         // pulse shape within the cycle
@@ -208,12 +288,30 @@ impl ParametricGlottis {
         if p.fry > 0.0 {
             oq = oq * (1.0 - p.fry) + 0.28 * p.fry;
         }
-        let mut pulse = shape(self.phase, oq, p.skew, p.closure_sharpness);
+        let ext = self.ext;
+        let eval_shape = |ph: f64, oq_v: f64| -> f64 {
+            if ext.opening_power == 1.0 && ext.closing_power == 1.0 {
+                shape(ph, oq_v, p.skew, p.closure_sharpness)
+            } else {
+                shape_ext(ph, oq_v, p.skew, p.closure_sharpness, ext.opening_power, ext.closing_power)
+            }
+        };
+        let mut pulse = if ext.fold_asymmetry > 0.0 {
+            let mut ph_r = self.phase - self.asym_phase_lag * oq;
+            if ph_r < 0.0 {
+                ph_r += 1.0;
+            }
+            let w_l = 0.5 * (1.0 + self.asym_amp_diff);
+            let w_r = 0.5 * (1.0 - self.asym_amp_diff);
+            w_l * eval_shape(self.phase, oq) + w_r * eval_shape(ph_r, oq)
+        } else {
+            eval_shape(self.phase, oq)
+        };
         if p.fry > 0.3 {
             // second, weaker pulse shortly after the first (double pulsing typical of fry)
             let ph2 = self.phase - 0.38;
             if ph2 > 0.0 {
-                pulse += 0.55 * smoothstep(0.3, 0.8, p.fry) * shape(ph2, oq * 0.8, p.skew, p.closure_sharpness);
+                pulse += 0.55 * smoothstep(0.3, 0.8, p.fry) * eval_shape(ph2, oq * 0.8);
             }
         }
         let effort_scale = 0.45 + 0.75 * p.effort;
@@ -221,7 +319,26 @@ impl ParametricGlottis {
         self.amp_sm += sc * (p.amplitude * effort_scale - self.amp_sm);
         self.closure_sm += sc * (p.closure - self.closure_sm);
         self.static_sm += sc * (p.abduction + p.chink - self.static_sm);
-        let vib = self.amp_sm * self.cycle_amp * self.voicing_sm * pulse;
+        let mut vib = self.amp_sm * self.cycle_amp * self.voicing_sm * pulse;
+        // Nonlinear Level-2 source-tract acoustic pressure coupling (Titze 2008):
+        // bounded mucosal cover deflection driven by AC transglottal pressure ripple (dp - dp_sm).
+        if ext.tract_coupling > 0.0 {
+            let dp_ref = js_max(self.dp_sm.abs(), 3.0 * CM_H2O);
+            let dp_ac = clamp((dp - self.dp_sm) / dp_ref, -1.5, 1.5);
+            self.tc_sm += self.tc_coef * (dp_ac - self.tc_sm);
+            let tc_mod = 1.0 + 0.35 * ext.tract_coupling * tanh(1.4 * self.tc_sm);
+            vib *= tc_mod;
+        }
+        // Pitch-synchronous glottal jet vortex-shedding modulation (Krane 2005):
+        // peaks during late-open / closing jet deceleration phase.
+        if ext.jet_phase_mod > 0.0 {
+            let d = (self.phase - 0.85 * oq) / js_max(0.15, 0.35 * oq);
+            let burst = exp(-0.5 * d * d);
+            let m = ext.jet_phase_mod;
+            self.jet_mod = (1.0 - 0.75 * m) + 2.0 * m * burst;
+        } else {
+            self.jet_mod = 1.0;
+        }
         let statics = self.static_sm * (1.0 - 0.92 * self.closure_sm);
         let a = js_max(0.0, vib + statics);
         self.area = a;
@@ -234,7 +351,10 @@ impl ParametricGlottis {
 
     /// How many of the smoothed values are denormal (for tests: none should be).
     pub fn denormal_states(&self) -> usize {
-        [self.dp_sm, self.voicing_sm, self.amp_sm, self.closure_sm, self.static_sm].iter().filter(|x| crate::airway::network::is_denormal(**x)).count()
+        [self.dp_sm, self.voicing_sm, self.amp_sm, self.closure_sm, self.static_sm, self.tc_sm]
+            .iter()
+            .filter(|x| crate::airway::network::is_denormal(**x))
+            .count()
     }
 
     /// Zero the smoothed values that have decayed to nothing (see `AirwayNetwork::flush_tiny`):
@@ -247,6 +367,7 @@ impl ParametricGlottis {
         tiny(&mut self.amp_sm);
         tiny(&mut self.closure_sm);
         tiny(&mut self.static_sm);
+        tiny(&mut self.tc_sm);
     }
 }
 
@@ -265,4 +386,24 @@ fn shape(ph: f64, oq: f64, skew: f64, sharp: f64) -> f64 {
     let soft = 0.5 + 0.5 * cos(PI * u);
     let hard = cos(0.5 * PI * u);
     soft + (hard - soft) * sharp
+}
+
+/// Extended normalised area pulse with independent opening & closing curvature exponents
+/// (Fant, Liljencrants & Lin 1985).
+#[inline]
+fn shape_ext(ph: f64, oq: f64, skew: f64, sharp: f64, open_pow: f64, close_pow: f64) -> f64 {
+    if ph >= oq {
+        return 0.0;
+    }
+    let t = ph / oq;
+    let s = clamp(skew, 0.3, 0.9);
+    if t < s {
+        let base = 0.5 - 0.5 * cos((PI * t) / s);
+        return if open_pow == 1.0 { base } else { pow(js_max(0.0, base), open_pow) };
+    }
+    let u = (t - s) / (1.0 - s);
+    let soft = 0.5 + 0.5 * cos(PI * u);
+    let hard = cos(0.5 * PI * u);
+    let base = soft + (hard - soft) * sharp;
+    if close_pow == 1.0 { base } else { pow(js_max(0.0, base), close_pow) }
 }

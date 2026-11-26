@@ -10,6 +10,7 @@ use crate::control::articulators::ArticulatorBank;
 use crate::control::score::{Blended, ControlKey, Gesture, GestureScore, Label, N_CONTROL};
 use crate::math::{PI, clamp, exp, js_max, js_min, js_sign, js_trunc_i32, pow, sqrt, tanh};
 use crate::physics::CM_H2O;
+use crate::sources::glottis::GlottisExtConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,6 +246,8 @@ pub struct HumanVoice {
     pub resonance_bias: ResonanceBias,
     /// direct physical glottis overrides (Stage 3)
     pub glottis_override: GlottisOverride,
+    /// speaker-specific vocal-fold dynamics, chink, asymmetry, coupling & jet noise (Round 04)
+    pub glottis_ext: GlottisExtConfig,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -328,6 +331,7 @@ impl HumanVoice {
             max_penetration: 0.1,
             resonance_bias: ResonanceBias::default(),
             glottis_override: GlottisOverride::default(),
+            glottis_ext: GlottisExtConfig::default(),
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -397,7 +401,10 @@ impl HumanVoice {
         // Most voices, women's and trained singers' included, leave a small posterior gap between
         // the arytenoids through the closed phase (Södersten & Lindestad 1990). It leaks a little
         // air and damps the tract, which lifts H1 and the band below 500 Hz.
-        g.chink = (0.008 + 0.03 * s.breathiness) * k2;
+        g.chink = match self.glottis_ext.chink_cm2 {
+            Some(c) => clamp(c, 0.0, 0.08),
+            None => (0.008 + 0.03 * s.breathiness) * k2,
+        };
         g.open_quotient = 0.78 - 0.36 * s.tension + body.open_phase;
         // Zhang 2016 (JASA 139, 1493, table II): closed quotient −0.0247 per degree of resting angle, in a 3D
         // model whose 0-4° open 0-10.1 mm². It's secondary there to the folds' thickness (hill-climb log, experiment 32)
@@ -452,6 +459,30 @@ impl HumanVoice {
         self.apply_source();
     }
 
+    /// Configure speaker-specific glottal pulse curvature, posterior chink, bilateral asymmetry,
+    /// nonlinear Level-2 tract pressure coupling, and pitch-synchronous glottal jet vortex noise.
+    pub fn set_glottis_ext(&mut self, ext: GlottisExtConfig) {
+        let ext = ext.clamped();
+        self.glottis_ext = ext;
+        self.glottis.ext = ext;
+        // Exact legacy 1.0x at jet_noise_gain == 1.0; smooth quadratic boost above 1.0 so 1..5
+        // spans ~23 dB of physiological breathy/airy singing turbulence without saturating.
+        let jg = ext.jet_noise_gain;
+        let jet_scale = if jg <= 1.0 { jg } else { jg * (1.0 + 0.5 * (jg - 1.0)) };
+        self.airway.noise_gain.glottis = 3.2e-6 * jet_scale;
+        self.airway.glottis_noise_lp_hz = ext.jet_noise_lp_hz;
+        // Wideband glottal jet impingement acts as a dipole source peaking at 2-6 kHz (Krane 2005):
+        // gently raise the HP corner above 3500 Hz LP so high-frequency air does not muddy F1.
+        self.airway.glottis_noise_hp_hz = if ext.jet_noise_lp_hz > 3500.0 {
+            300.0 + 0.30 * (ext.jet_noise_lp_hz - 3500.0)
+        } else {
+            300.0
+        };
+        self.airway.glottis_noise_phase_mod = ext.jet_phase_mod > 0.0;
+        self.airway.net.glottis_noise_mod = 1.0;
+        self.apply_source();
+    }
+
     #[inline]
     fn with_resonance_bias(&self, mut x: crate::anatomy::human::HumanArtic) -> crate::anatomy::human::HumanArtic {
         let b = self.resonance_bias;
@@ -499,6 +530,9 @@ impl HumanVoice {
                 net.set_fixed_pressure(lungs, self.p_lung_now + lung_excess * self.lung_flow);
                 let a = self.glottis.next(net.p[sub_node] - net.p[supra]);
                 net.set_port_area(gp, a);
+                if self.airway.glottis_noise_phase_mod {
+                    net.glottis_noise_mod = self.glottis.jet_mod;
+                }
                 let y = net.step();
                 if self.dec.push(y) {
                     // output sample

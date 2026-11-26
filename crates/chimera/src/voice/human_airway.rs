@@ -193,6 +193,12 @@ pub struct HumanAirway {
     pub dx_stable: f64,
     /// noise gains (tunable)
     pub noise_gain: NoiseGains,
+    /// low-pass cutoff (Hz) for glottal jet turbulence (default 3500.0 Hz)
+    pub glottis_noise_lp_hz: f64,
+    /// high-pass cutoff (Hz) for glottal jet turbulence (default 300.0 Hz; higher for dipole jet air)
+    pub glottis_noise_hp_hz: f64,
+    /// enable per-sample pitch-synchronous modulation of glottal jet turbulence
+    pub glottis_noise_phase_mod: bool,
     /// max area change rate (cm²/s, body-scaled): a physiological guard against geometric jumps
     pub max_area_rate: f64,
     /// additional rate per cm² of current area (1/s)
@@ -407,6 +413,9 @@ impl HumanAirway {
             or_len: 8.3,
             dx_stable,
             noise_gain: NoiseGains { glottis: 3.2e-6, constriction: 1.364e-6, teeth: 3.0e-6 },
+            glottis_noise_lp_hz: 3500.0,
+            glottis_noise_hp_hz: 300.0,
+            glottis_noise_phase_mod: false,
             max_area_rate: 45.0,
             area_rate_gain: 40.0,
             seal_rate: 5.0,
@@ -548,7 +557,11 @@ impl HumanAirway {
         let mut list = core::mem::take(&mut self.noise_list);
         list.clear();
         // aspiration: jet from the glottis hits the epilarynx/ventricular region
-        list.push(NoiseSpec::new(self.glottis_port, self.branch_of(self.pharynx, 1), self.branch_of(self.trachea, self.trachea.n as isize - 2), g.glottis).band(3500.0, 300.0));
+        list.push(
+            NoiseSpec::new(self.glottis_port, self.branch_of(self.pharynx, 1), self.branch_of(self.trachea, self.trachea.n as isize - 2), g.glottis)
+                .band(self.glottis_noise_lp_hz, self.glottis_noise_hp_hz)
+                .phase_modulated(self.glottis_noise_phase_mod),
+        );
         // narrowest open point in pharynx+oral (global position index p over concatenated tubes)
         let (n_ph, n_or) = (self.n_ph, self.n_or);
         let mut min_a = f64::INFINITY;

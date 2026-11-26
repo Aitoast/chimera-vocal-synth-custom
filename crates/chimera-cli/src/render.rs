@@ -26,6 +26,7 @@ use chimera::phonetics::mandarin::{MandarinLexicon, is_han};
 use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
+use chimera::sources::glottis::GlottisExtConfig;
 use chimera::voice::human_airway::{LarynxExtConfig, PiriformConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
@@ -709,6 +710,32 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         };
         v.set_glottis_override(ov);
         println!("custom glottis: {:?}", ov);
+    }
+    if let Some(ge) = j.get("glottis_ext").and_then(|val| val.as_object()) {
+        let def = GlottisExtConfig::default();
+        let cfg = GlottisExtConfig {
+            opening_power: ge.get("opening_power").and_then(|x| x.as_f64()).unwrap_or(def.opening_power),
+            closing_power: ge.get("closing_power").and_then(|x| x.as_f64()).unwrap_or(def.closing_power),
+            chink_cm2: ge.get("chink_cm2").and_then(|x| x.as_f64()),
+            fold_asymmetry: ge.get("fold_asymmetry").and_then(|x| x.as_f64()).unwrap_or(def.fold_asymmetry),
+            tract_coupling: ge.get("tract_coupling").and_then(|x| x.as_f64()).unwrap_or(def.tract_coupling),
+            jet_noise_gain: ge.get("jet_noise_gain").and_then(|x| x.as_f64()).unwrap_or(def.jet_noise_gain),
+            jet_noise_lp_hz: ge.get("jet_noise_lp_hz").and_then(|x| x.as_f64()).unwrap_or(def.jet_noise_lp_hz),
+            jet_phase_mod: ge.get("jet_phase_mod").and_then(|x| x.as_f64()).unwrap_or(def.jet_phase_mod),
+        }
+        .clamped();
+        v.set_glottis_ext(cfg);
+        println!(
+            "custom glottis_ext: open_pow={} close_pow={} chink={:?} asym={} tc={} jet=({}x, {} Hz, mod={})",
+            fixed(cfg.opening_power, 3),
+            fixed(cfg.closing_power, 3),
+            cfg.chink_cm2,
+            fixed(cfg.fold_asymmetry, 3),
+            fixed(cfg.tract_coupling, 3),
+            fixed(cfg.jet_noise_gain, 2),
+            fixed(cfg.jet_noise_lp_hz, 0),
+            fixed(cfg.jet_phase_mod, 2),
+        );
     }
     let (mut t, mut k, mut end) = (t0, 0usize, 0.0f64);
     let mut phrase: Vec<SungNote> = Vec::new();
