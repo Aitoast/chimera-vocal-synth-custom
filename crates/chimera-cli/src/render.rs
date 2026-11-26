@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::GlottisExtConfig;
-use chimera::voice::human_airway::{LarynxExtConfig, PiriformConfig};
+use chimera::voice::human_airway::{LarynxExtConfig, OralAnatomyConfig, PiriformConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -664,7 +664,37 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
-    let mut v = HumanVoice::new_with_extensions(FS, b, oversample, piriform, larynx_ext);
+    let oral_anatomy = j.get("oral_anatomy").and_then(|val| val.as_object()).map(|oa| {
+        let def = OralAnatomyConfig::default();
+        let cfg = OralAnatomyConfig {
+            oral_len_scale: oa.get("oral_len_scale").and_then(|x| x.as_f64()).unwrap_or(def.oral_len_scale),
+            palate_height_cm: oa.get("palate_height_cm").and_then(|x| x.as_f64()).unwrap_or(def.palate_height_cm),
+            oral_area_scale: oa.get("oral_area_scale").and_then(|x| x.as_f64()).unwrap_or(def.oral_area_scale),
+            pharynx_area_scale: oa.get("pharynx_area_scale").and_then(|x| x.as_f64()).unwrap_or(def.pharynx_area_scale),
+            tongue_x_bias: oa.get("tongue_x_bias").and_then(|x| x.as_f64()).unwrap_or(def.tongue_x_bias),
+            tongue_y_bias: oa.get("tongue_y_bias").and_then(|x| x.as_f64()).unwrap_or(def.tongue_y_bias),
+            jaw_bias: oa.get("jaw_bias").and_then(|x| x.as_f64()).unwrap_or(def.jaw_bias),
+            vowel_space_scale: oa.get("vowel_space_scale").and_then(|x| x.as_f64()).unwrap_or(def.vowel_space_scale),
+            f0_jaw_tuning: oa.get("f0_jaw_tuning").and_then(|x| x.as_f64()).unwrap_or(def.f0_jaw_tuning),
+            vestibule_vol_cm3: oa.get("vestibule_vol_cm3").and_then(|x| x.as_f64()).unwrap_or(def.vestibule_vol_cm3),
+        }
+        .clamped();
+        println!(
+            "custom oral_anatomy: oral_len={}x pal_h={}cm area=(or={}x, ph={}x) tongue=({}, {}) jaw={} vspace={} f0_jaw={} vest={}cm3",
+            fixed(cfg.oral_len_scale, 3),
+            fixed(cfg.palate_height_cm, 3),
+            fixed(cfg.oral_area_scale, 3),
+            fixed(cfg.pharynx_area_scale, 3),
+            fixed(cfg.tongue_x_bias, 3),
+            fixed(cfg.tongue_y_bias, 3),
+            fixed(cfg.jaw_bias, 3),
+            fixed(cfg.vowel_space_scale, 3),
+            fixed(cfg.f0_jaw_tuning, 2),
+            fixed(cfg.vestibule_vol_cm3, 3),
+        );
+        cfg
+    });
+    let mut v = HumanVoice::new_with_anatomy(FS, b, oversample, piriform, larynx_ext, oral_anatomy);
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];
     v.set_source(&SourcePatch {

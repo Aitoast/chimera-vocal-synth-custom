@@ -2,10 +2,10 @@
 //! oversampled internal rate and decimated. The same code renders in real time (the browser's
 //! AudioWorklet, a DAW's audio thread) and offline, sample for sample.
 
-use super::human_airway::{HumanAirway, LarynxExtConfig, PiriformConfig};
+use super::human_airway::{HumanAirway, LarynxExtConfig, OralAnatomyConfig, PiriformConfig};
 use crate::airway::decimator::Decimator;
 use crate::anatomy::geom::Vec2;
-use crate::anatomy::human::{ArticKey, ArticPatch, BODY_MALE, HumanBody, N_ARTIC};
+use crate::anatomy::human::{ArticKey, ArticPatch, BODY_MALE, HumanBody, N_ARTIC, NEUTRAL};
 use crate::control::articulators::ArticulatorBank;
 use crate::control::score::{Blended, ControlKey, Gesture, GestureScore, Label, N_CONTROL};
 use crate::math::{PI, clamp, exp, js_max, js_min, js_sign, js_trunc_i32, pow, sqrt, tanh};
@@ -248,6 +248,8 @@ pub struct HumanVoice {
     pub glottis_override: GlottisOverride,
     /// speaker-specific vocal-fold dynamics, chink, asymmetry, coupling & jet noise (Round 04)
     pub glottis_ext: GlottisExtConfig,
+    /// speaker-specific oral/palatal anatomy, tongue/jaw habits & F0-jaw tuning (Round 06)
+    pub oral_anatomy: Option<OralAnatomyConfig>,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -279,9 +281,23 @@ impl HumanVoice {
         piriform: Option<PiriformConfig>,
         larynx_ext: Option<LarynxExtConfig>,
     ) -> Self {
+        Self::new_with_anatomy(fs_out, body, oversample, piriform, larynx_ext, None)
+    }
+
+    /// A voice rendering at `fs_out` with optional bilateral piriform fossae, laryngeal
+    /// extensions, and speaker oral/tongue/palatal arch anatomy.
+    pub fn new_with_anatomy(
+        fs_out: f64,
+        body: HumanBody,
+        oversample: usize,
+        piriform: Option<PiriformConfig>,
+        larynx_ext: Option<LarynxExtConfig>,
+        oral_anatomy: Option<OralAnatomyConfig>,
+    ) -> Self {
         let m = oversample;
         let fs = fs_out * m as f64;
-        let airway = HumanAirway::new_with_extensions(fs, body, piriform, larynx_ext);
+        let oral_anatomy = oral_anatomy.map(OralAnatomyConfig::clamped);
+        let airway = HumanAirway::new_with_anatomy(fs, body, piriform, larynx_ext, oral_anatomy);
         let n_tract = airway.n_ph + airway.n_or;
         let mut v = HumanVoice {
             fs_out,
@@ -332,6 +348,7 @@ impl HumanVoice {
             resonance_bias: ResonanceBias::default(),
             glottis_override: GlottisOverride::default(),
             glottis_ext: GlottisExtConfig::default(),
+            oral_anatomy,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -500,6 +517,38 @@ impl HumanVoice {
         }
         if b.lip_width != 0.0 {
             x.lip_width = clamp(x.lip_width + b.lip_width, 0.0, 1.0);
+        }
+        if let Some(oa) = self.oral_anatomy {
+            if oa.vowel_space_scale != 1.0 {
+                let s = oa.vowel_space_scale;
+                x.tb_x = NEUTRAL.tb_x + (x.tb_x - NEUTRAL.tb_x) * s;
+                x.tb_y = NEUTRAL.tb_y + (x.tb_y - NEUTRAL.tb_y) * s;
+                x.jaw = NEUTRAL.jaw + (x.jaw - NEUTRAL.jaw) * s;
+                x.lip_ap = NEUTRAL.lip_ap + (x.lip_ap - NEUTRAL.lip_ap) * s;
+                x.lip_prot = NEUTRAL.lip_prot + (x.lip_prot - NEUTRAL.lip_prot) * s;
+            }
+            if oa.tongue_x_bias != 0.0 {
+                x.tb_x += oa.tongue_x_bias;
+                x.tt_x += oa.tongue_x_bias;
+            }
+            if oa.tongue_y_bias != 0.0 {
+                x.tb_y += oa.tongue_y_bias;
+                x.tt_y += 0.65 * oa.tongue_y_bias;
+            }
+            if oa.jaw_bias != 0.0 {
+                x.jaw += oa.jaw_bias;
+            }
+            // Sundberg (1975) soprano high-F0 formant tuning: jaw opens and tongue fronts smoothly above 330 Hz
+            if oa.f0_jaw_tuning > 0.0 && self.f0 > 330.0 {
+                let u = clamp((self.f0 - 330.0) / 300.0, 0.0, 1.0);
+                let t = oa.f0_jaw_tuning * u;
+                x.jaw += 0.55 * t;
+                x.tb_x += 0.35 * t;
+                x.tt_x += 0.35 * t;
+                x.lip_ap += 0.25 * t;
+            }
+            x.jaw = clamp(x.jaw, -0.2, 3.0);
+            x.lip_prot = clamp(x.lip_prot, -0.2, 1.6);
         }
         x
     }
@@ -706,8 +755,9 @@ impl HumanVoice {
             }
             changed = true;
             let depth = lim - d; // > 0, body cm
-            // body → template displacement (oral x is compressed by 0.86 in the template map)
-            let sx = (if artic.x.get(kx) > 0.5 { 1.0 / 0.86 } else { 1.0 }) / k;
+            // body → template displacement (oral x is compressed by oral_x_scale in the template map)
+            let oral_x = tract.oral_x_scale();
+            let sx = (if artic.x.get(kx) > 0.5 { 1.0 / oral_x } else { 1.0 }) / k;
             let sy = 1.0 / k;
             *artic.x.get_mut(kx) += n.x * depth * sx;
             *artic.x.get_mut(ky) += n.y * depth * sy;

@@ -144,6 +144,68 @@ impl LarynxExtConfig {
     }
 }
 
+/// Speaker-specific oral/palatal arch anatomy, tongue/jaw resting articulation habits,
+/// Sundberg (1975) high-F0 jaw-tongue formant tuning, and oral vestibule side-cavity
+/// (Story 2005; Birkholz 2013; Maeda 1990; Stevens 1998; Sundberg 1975).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OralAnatomyConfig {
+    /// Independent oral cavity length multiplier (0.72..1.25, default 1.0 = legacy 0.86 compression).
+    pub oral_len_scale: f64,
+    /// Hard-palate arch apex height offset (physical cm, -0.55..0.55, default 0.0).
+    pub palate_height_cm: f64,
+    /// Multiplier on oral & anterior dental-arch AreaLaw α (0.60..1.50, default 1.0).
+    pub oral_area_scale: f64,
+    /// Multiplier on pharyngeal AreaLaw α (0.60..1.50, default 1.0).
+    pub pharynx_area_scale: f64,
+    /// Speaker baseline tongue body/tip fronting (+) / backing (−) bias (cm, -0.85..0.85, default 0.0).
+    pub tongue_x_bias: f64,
+    /// Speaker baseline tongue body elevation (+) / lowering (−) bias (cm, -0.65..0.65, default 0.0).
+    pub tongue_y_bias: f64,
+    /// Speaker baseline jaw opening bias (cm, -0.45..0.85, default 0.0).
+    pub jaw_bias: f64,
+    /// Vowel articulation space scaling about NEUTRAL (0.65..1.35, default 1.0).
+    pub vowel_space_scale: f64,
+    /// Sundberg (1975) high-F0 (>330 Hz) jaw-opening & tongue-fronting formant tuning (0.0..1.0, default 0.0).
+    pub f0_jaw_tuning: f64,
+    /// Cheek-teeth oral vestibule Helmholtz side-cavity volume (cm³, 0.0..2.5; < 0.02 disables).
+    pub vestibule_vol_cm3: f64,
+}
+
+impl Default for OralAnatomyConfig {
+    fn default() -> Self {
+        OralAnatomyConfig {
+            oral_len_scale: 1.0,
+            palate_height_cm: 0.0,
+            oral_area_scale: 1.0,
+            pharynx_area_scale: 1.0,
+            tongue_x_bias: 0.0,
+            tongue_y_bias: 0.0,
+            jaw_bias: 0.0,
+            vowel_space_scale: 1.0,
+            f0_jaw_tuning: 0.0,
+            vestibule_vol_cm3: 0.0,
+        }
+    }
+}
+
+impl OralAnatomyConfig {
+    pub fn clamped(self) -> Self {
+        OralAnatomyConfig {
+            oral_len_scale: clamp(self.oral_len_scale, 0.72, 1.25),
+            palate_height_cm: clamp(self.palate_height_cm, -0.55, 0.55),
+            oral_area_scale: clamp(self.oral_area_scale, 0.60, 1.50),
+            pharynx_area_scale: clamp(self.pharynx_area_scale, 0.60, 1.50),
+            tongue_x_bias: clamp(self.tongue_x_bias, -0.85, 0.85),
+            tongue_y_bias: clamp(self.tongue_y_bias, -0.65, 0.65),
+            jaw_bias: clamp(self.jaw_bias, -0.45, 0.85),
+            vowel_space_scale: clamp(self.vowel_space_scale, 0.65, 1.35),
+            f0_jaw_tuning: clamp(self.f0_jaw_tuning, 0.0, 1.0),
+            vestibule_vol_cm3: clamp(self.vestibule_vol_cm3, 0.0, 2.5),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HumanAirway {
     pub net: AirwayNetwork,
@@ -165,6 +227,10 @@ pub struct HumanAirway {
     pub vallecula: Option<Tube>,
     /// Active laryngeal extension configuration, if any.
     pub larynx_ext: Option<LarynxExtConfig>,
+    /// Oral vestibule Helmholtz side-cavity node, if enabled.
+    pub vestibule: Option<usize>,
+    /// Active oral anatomy configuration, if any.
+    pub oral_anatomy: Option<OralAnatomyConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -240,9 +306,26 @@ impl HumanAirway {
     /// `fs`: internal sample rate (Hz) with optional bilateral piriform fossae and laryngeal
     /// extensions (epilarynx geometry, laryngeal ventricle Helmholtz cavity, vallecula branch).
     pub fn new_with_extensions(fs: f64, body: HumanBody, piriform: Option<PiriformConfig>, larynx_ext: Option<LarynxExtConfig>) -> Self {
+        Self::new_with_anatomy(fs, body, piriform, larynx_ext, None)
+    }
+
+    /// `fs`: internal sample rate (Hz) with optional bilateral piriform fossae, laryngeal
+    /// extensions, and speaker oral/palatal arch/vestibule anatomy.
+    pub fn new_with_anatomy(
+        fs: f64,
+        body: HumanBody,
+        piriform: Option<PiriformConfig>,
+        larynx_ext: Option<LarynxExtConfig>,
+        oral_anatomy: Option<OralAnatomyConfig>,
+    ) -> Self {
         let k = body.scale;
         let larynx_ext = larynx_ext.map(LarynxExtConfig::clamped);
-        let mut tract = HumanVocalTract::new(body);
+        let oral_anatomy = oral_anatomy.map(OralAnatomyConfig::clamped);
+        let mut tract = if let Some(oa) = oral_anatomy {
+            HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
+        } else {
+            HumanVocalTract::new(body)
+        };
         if let Some(lex) = larynx_ext {
             tract.epilarynx_len_scale = lex.epilarynx_len_scale;
             tract.epilarynx_area_scale = lex.epilarynx_area_scale;
@@ -252,14 +335,16 @@ impl HumanAirway {
         let dx_stable = (C_SOUND / fs) / 0.97;
         // node counts from the shortest expected lengths (larynx raised, lips retracted)
         let ph_min_len = 8.7 * k * (0.55 + 0.45 * body.pharynx) - 1.6 * k;
-        let or_min_len = 8.3 * k - 1.0 * k;
+        let or_len_scale = oral_anatomy.map_or(1.0, |oa| oa.oral_len_scale);
+        let or_min_len = if or_len_scale == 1.0 { 8.3 * k - 1.0 * k } else { (8.3 * or_len_scale - 1.0) * k };
         let n_ph = (8.0f64).max((ph_min_len / dx_min).floor()) as usize;
         let n_or = (8.0f64).max((or_min_len / dx_min).floor()) as usize;
 
         let tr_len = 12.0 * k;
         let trachea = net.add_tube(TubeSpec::new("trachea", js_max(6.0, (tr_len / js_max(dx_min, 0.9 * k)).floor()) as usize, tr_len, Area::Uniform(2.5 * k * k)).wall(Some(WALL_TRACHEA)));
         let pharynx = net.add_tube(TubeSpec::new("pharynx", n_ph, 8.8 * k, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.25));
-        let oral = net.add_tube(TubeSpec::new("oral", n_or, 8.3 * k, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.5));
+        let or_init_len = if or_len_scale == 1.0 { 8.3 * k } else { js_max(8.3 * k * or_len_scale, n_or as f64 * dx_stable) };
+        let oral = net.add_tube(TubeSpec::new("oral", n_or, or_init_len, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.5));
         let na_len = 11.4 * k;
         let n_na = js_max(8.0, (na_len / js_max(dx_min, 0.5 * k)).floor()) as usize;
         let na_areas: Vec<f64> = (0..n_na)
@@ -374,6 +459,31 @@ impl HumanAirway {
         } else {
             (None, None)
         };
+        // Optional oral vestibule Helmholtz side-cavity (cheek-teeth pocket, Stevens 1998)
+        let vestibule = if let Some(oa) = oral_anatomy {
+            if oa.vestibule_vol_cm3 >= 0.02 {
+                let vol = oa.vestibule_vol_cm3;
+                // Volume-preserving 1-node cavity with dx >= dx_stable for CFL safety
+                let cav_len = js_max(cbrt(vol), dx_stable);
+                let cav_area = vol / cav_len;
+                let vest_tube = net.add_tube(TubeSpec::new("vestibule", 1, cav_len, Area::Uniform(cav_area)).wall(Some(WALL_SOFT)).perimeter(1.3));
+                let neck_area = 0.35 * k * k;
+                let neck_len = 0.40 * k;
+                // Helmholtz leapfrog stability guard: T^2 * omega_H^2 <= 1.44 (f_H <= 0.19 * fs)
+                let l_min_stable = (C_SOUND * C_SOUND * neck_area) / (1.44 * fs * fs * vol);
+                let neck_len_eff = js_max(neck_len, l_min_stable);
+                net.add_port(
+                    oral.node(n_or.saturating_sub(2)),
+                    vest_tube.first_node(),
+                    PortSpec::new(neck_area, neck_len_eff).kinetic(0.0, 0.0).no_half_sections(),
+                );
+                Some(vest_tube.first_node())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // maxillary sinus (Helmholtz) on the nasal cavity
         let sinus = net.add_cavity("sinus", 14.0 * k * k * k, None);
         net.add_port(nasal.node(js_round(n_na as f64 * 0.45) as usize), sinus, PortSpec::new(0.12 * k * k, 0.5 * k).kinetic(0.0, 0.0).no_half_sections());
@@ -394,6 +504,8 @@ impl HumanAirway {
             ventricle,
             vallecula,
             larynx_ext,
+            vestibule,
+            oral_anatomy,
             lungs,
             lung_port,
             lung_port_excess,

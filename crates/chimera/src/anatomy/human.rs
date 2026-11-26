@@ -653,10 +653,35 @@ pub struct HumanVocalTract {
     pub epilarynx_len_scale: f64,
     /// speaker-specific epilarynx cross-sectional area multiplier (default 1.0, range 0.40..1.60)
     pub epilarynx_area_scale: f64,
+    /// oral cavity x compression factor (default 0.86; 0.86 * oral_len_scale)
+    oral_x_scale: f64,
 }
 
 impl HumanVocalTract {
     pub fn new(body: HumanBody) -> Self {
+        Self::new_with_oral(body, 1.0, 0.0, 1.0, 1.0)
+    }
+
+    /// Construct a vocal tract with speaker-specific oral length scaling, palatal arch height
+    /// offset (physical cm at the vault apex), and oral/pharyngeal cross-sectional area multipliers.
+    /// Defaults `(1.0, 0.0, 1.0, 1.0)` are bit-identical to [`HumanVocalTract::new`].
+    pub fn new_with_oral(
+        body: HumanBody,
+        oral_len_scale: f64,
+        palate_height_cm: f64,
+        oral_area_scale: f64,
+        pharynx_area_scale: f64,
+    ) -> Self {
+        let oral_x_scale = if oral_len_scale == 1.0 { 0.86 } else { 0.86 * clamp(oral_len_scale, 0.72, 1.25) };
+        let mut area_law = AreaLaw { pharynx: (2.0, 1.4), oral: (2.6, 1.4), front: (2.0, 1.4), ahead: (1.6, 1.4) };
+        if oral_area_scale != 1.0 {
+            let os = clamp(oral_area_scale, 0.60, 1.50);
+            area_law.oral.0 *= os;
+            area_law.ahead.0 *= os;
+        }
+        if pharynx_area_scale != 1.0 {
+            area_law.pharynx.0 *= clamp(pharynx_area_scale, 0.60, 1.50);
+        }
         let mut t = HumanVocalTract {
             body,
             k: body.scale,
@@ -672,15 +697,27 @@ impl HumanVocalTract {
             contact_body: 1.0,
             contact_tip_n: v(0.0, -1.0),
             contact_body_n: v(0.0, -1.0),
-            area_law: AreaLaw { pharynx: (2.0, 1.4), oral: (2.6, 1.4), front: (2.0, 1.4), ahead: (1.6, 1.4) },
+            area_law,
             epilarynx_len_scale: 1.0,
             epilarynx_area_scale: 1.0,
+            oral_x_scale,
         };
         let p = |x: f64, y: f64| t.p(x, y);
         // posterior pharyngeal wall, bottom → top (curving forward into nasopharynx roof)
         let phar_wall = catmull_rom(&[p(-1.0, -1.5), p(-1.1, 1.5), p(-1.2, 3.6), p(-1.3, 5.6), p(-1.38, 7.5), p(-1.33, 8.9), p(-1.05, 10.1), p(-0.45, 10.9), p(0.4, 11.3)], 4);
         let pns = p(1.0, 9.75);
-        let palate = catmull_rom(&[p(1.0, 9.6), p(1.8, 9.92), p(2.7, 10.18), p(3.6, 10.3), p(4.4, 10.25), p(5.1, 10.05), p(5.7, 9.72), p(6.15, 9.36), p(6.5, 9.05), p(6.78, 8.7), p(6.98, 8.3), p(7.12, 7.95)], 3);
+        let pal_ctrl_raw = [(1.0, 9.6), (1.8, 9.92), (2.7, 10.18), (3.6, 10.3), (4.4, 10.25), (5.1, 10.05), (5.7, 9.72), (6.15, 9.36), (6.5, 9.05), (6.78, 8.7), (6.98, 8.3), (7.12, 7.95)];
+        let mut pal_ctrl = [v(0.0, 0.0); 12];
+        let pal_h = if palate_height_cm == 0.0 { 0.0 } else { clamp(palate_height_cm, -0.55, 0.55) };
+        for (i, &(x, y)) in pal_ctrl_raw.iter().enumerate() {
+            let mut q = p(x, y);
+            if pal_h != 0.0 && i > 0 && i < 11 {
+                let u = i as f64 / 11.0;
+                q.y += pal_h * sin(PI * u);
+            }
+            pal_ctrl[i] = q;
+        }
+        let palate = catmull_rom(&pal_ctrl, 3);
         let condyle = p(-2.5, 10.5);
         let polar_c = p(2.6, 6.95);
         let polar_c2 = p(5.0, 6.85);
@@ -695,14 +732,14 @@ impl HumanVocalTract {
         t
     }
 
-    /// Template point → body coordinates. The oral region (x > 0.5) is compressed by 0.86 so the
-    /// template's landmarks give a ≈17.5 cm neutral tract; the pharynx (y < 7) is shortened by the
+    /// Template point → body coordinates. The oral region (x > 0.5) is compressed by `oral_x_scale`
+    /// (default 0.86 for a ≈17.5 cm neutral tract); the pharynx (y < 7) is shortened by the
     /// body's pharynx factor; everything is scaled by the body size.
     #[inline]
     pub fn p(&self, x: f64, y: f64) -> Vec2 {
         let k = self.k;
         let ph = self.body.pharynx;
-        let xx = if x > 0.5 { 0.5 + (x - 0.5) * 0.86 } else { x };
+        let xx = if x > 0.5 { 0.5 + (x - 0.5) * self.oral_x_scale } else { x };
         let yy = if y < 7.0 { 7.0 - (7.0 - y) * ph } else { y };
         v(xx * k, yy * k)
     }
@@ -714,7 +751,7 @@ impl HumanVocalTract {
         let mut xx = x / k;
         let mut yy = y / k;
         if xx > 0.5 {
-            xx = 0.5 + (xx - 0.5) / 0.86;
+            xx = 0.5 + (xx - 0.5) / self.oral_x_scale;
         }
         if yy < 7.0 {
             yy = 7.0 - (7.0 - yy) / ph;
@@ -724,6 +761,10 @@ impl HumanVocalTract {
 
     pub fn scale(&self) -> f64 {
         self.k
+    }
+
+    pub fn oral_x_scale(&self) -> f64 {
+        self.oral_x_scale
     }
 
     /// The outer and inner walls' hard landmarks, for drawing.
@@ -742,7 +783,7 @@ impl HumanVocalTract {
     pub fn compute(&mut self, a: &HumanArtic, f: &mut HumanFrame) {
         let k = self.k;
         let sc = &mut self.sc;
-        let this = HumanVocalTractView { k, body: self.body, condyle: self.condyle };
+        let this = HumanVocalTractView { k, body: self.body, condyle: self.condyle, oral_x_scale: self.oral_x_scale };
         let lar = a.larynx * k;
         let glottis = add(this.p(0.0, 0.0), v(0.0, lar));
 
@@ -1400,6 +1441,7 @@ struct HumanVocalTractView {
     k: f64,
     body: HumanBody,
     condyle: Vec2,
+    oral_x_scale: f64,
 }
 
 impl HumanVocalTractView {
@@ -1407,7 +1449,7 @@ impl HumanVocalTractView {
     fn p(&self, x: f64, y: f64) -> Vec2 {
         let k = self.k;
         let ph = self.body.pharynx;
-        let xx = if x > 0.5 { 0.5 + (x - 0.5) * 0.86 } else { x };
+        let xx = if x > 0.5 { 0.5 + (x - 0.5) * self.oral_x_scale } else { x };
         let yy = if y < 7.0 { 7.0 - (7.0 - y) * ph } else { y };
         v(xx * k, yy * k)
     }
