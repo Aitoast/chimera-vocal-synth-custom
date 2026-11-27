@@ -8,7 +8,7 @@ use crate::anatomy::geom::Vec2;
 use crate::anatomy::human::{ArticKey, ArticPatch, BODY_MALE, HumanBody, N_ARTIC, NEUTRAL};
 use crate::control::articulators::ArticulatorBank;
 use crate::control::score::{Blended, ControlKey, Gesture, GestureScore, Label, N_CONTROL};
-use crate::math::{PI, clamp, exp, js_max, js_min, js_sign, js_trunc_i32, pow, sqrt, tanh};
+use crate::math::{PI, clamp, exp, js_max, js_min, js_sign, js_trunc_i32, pow, smoothstep, sqrt, tanh};
 use crate::physics::CM_H2O;
 use crate::sources::glottis::{GlottisExtConfig, RegisterExtConfig, register_blend};
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,138 @@ impl ExpressionConfig {
     }
 }
 
+/// Speaker-specific biomechanical articulatory space calibration, Maeda (1990) cross-axis
+/// muscle synergies, and generalized Sundberg (1987) high-F0 vowel modification (copertura; Round 15).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArticCalConfig {
+    /// Independent tongue-body horizontal excursion scale about NEUTRAL (0.40..1.80, default 1.0).
+    #[serde(alias = "tb_x_scale")]
+    pub tb_x_scale: f64,
+    /// Independent tongue-body vertical excursion scale about NEUTRAL (0.40..1.80, default 1.0).
+    #[serde(alias = "tb_y_scale")]
+    pub tb_y_scale: f64,
+    /// Independent jaw opening excursion scale about NEUTRAL (0.40..1.80, default 1.0).
+    #[serde(alias = "jaw_scale")]
+    pub jaw_scale: f64,
+    /// Independent lip aperture excursion scale about NEUTRAL (0.35..1.85, default 1.0).
+    #[serde(alias = "lip_ap_scale")]
+    pub lip_ap_scale: f64,
+    /// Speaker resting lip-aperture offset on open vowels (cm, -0.65..0.85, default 0.0).
+    /// Smoothly gated by open aperture so bilabial stops/nasals still seal cleanly.
+    #[serde(alias = "lip_ap_bias")]
+    pub lip_ap_bias: f64,
+    /// Independent lip protrusion/rounding excursion scale about NEUTRAL (0.00..2.00, default 1.0).
+    #[serde(alias = "lip_prot_scale")]
+    pub lip_prot_scale: f64,
+    /// Speaker resting lip-protrusion offset (cm, -0.30..0.85, default 0.0).
+    #[serde(alias = "lip_prot_bias")]
+    pub lip_prot_bias: f64,
+    /// Mandible-to-tongue-body horizontal biomechanical synergy (Maeda 1990; -0.80..0.80, default 0.0).
+    /// Adds `jaw_to_tb_x * (jaw - NEUTRAL.jaw)` to `tb_x`.
+    #[serde(alias = "jaw_to_tb_x")]
+    pub jaw_to_tb_x: f64,
+    /// Vowel-quadrilateral front/back-to-height tilt synergy (-0.80..0.80, default 0.0).
+    /// Adds `back_to_tb_y * (tb_x - NEUTRAL.tb_x)` to `tb_y`.
+    #[serde(alias = "back_to_tb_y")]
+    pub back_to_tb_y: f64,
+    /// Back-vowel lip-protrusion rounding synergy (-0.80..0.80, default 0.0).
+    /// Adds `back_to_lip_prot * max(0, NEUTRAL.tb_x - tb_x)` to `lip_prot`.
+    #[serde(alias = "back_to_lip_prot")]
+    pub back_to_lip_prot: f64,
+    /// Back-vowel lip-aperture narrowing/widening synergy (-0.80..0.80, default 0.0).
+    /// Adds `back_to_lip_ap * max(0, NEUTRAL.tb_x - tb_x)` to `lip_ap` (gated on open lips).
+    #[serde(alias = "back_to_lip_ap")]
+    pub back_to_lip_ap: f64,
+    /// Open-vowel aryepiglottic twang coupling (-0.55..0.55, default 0.0).
+    /// Adds `open_to_epilarynx * (jaw - NEUTRAL.jaw)` to `epilarynx`.
+    #[serde(alias = "open_to_epilarynx")]
+    pub open_to_epilarynx: f64,
+    /// High-F0 vowel modification (copertura) onset frequency (Hz, 240.0..480.0, default 330.0).
+    #[serde(alias = "f0_tune_start_hz")]
+    pub f0_tune_start_hz: f64,
+    /// High-F0 tongue-body vertical shift above `f0_tune_start_hz` (cm, -0.80..0.80, default 0.0).
+    #[serde(alias = "f0_tune_tb_y")]
+    pub f0_tune_tb_y: f64,
+    /// High-F0 lip protrusion modification above `f0_tune_start_hz` (cm, -0.60..0.80, default 0.0).
+    #[serde(alias = "f0_tune_lip_prot")]
+    pub f0_tune_lip_prot: f64,
+    /// High-F0 lip aperture modification above `f0_tune_start_hz` (cm, -0.60..0.80, default 0.0; gated on open lips).
+    #[serde(alias = "f0_tune_lip_ap")]
+    pub f0_tune_lip_ap: f64,
+    /// High-F0 smooth larynx height shift above `f0_tune_start_hz` (cm, -0.80..0.80, default 0.0).
+    #[serde(alias = "f0_tune_larynx")]
+    pub f0_tune_larynx: f64,
+}
+
+impl Default for ArticCalConfig {
+    fn default() -> Self {
+        ArticCalConfig {
+            tb_x_scale: 1.0,
+            tb_y_scale: 1.0,
+            jaw_scale: 1.0,
+            lip_ap_scale: 1.0,
+            lip_ap_bias: 0.0,
+            lip_prot_scale: 1.0,
+            lip_prot_bias: 0.0,
+            jaw_to_tb_x: 0.0,
+            back_to_tb_y: 0.0,
+            back_to_lip_prot: 0.0,
+            back_to_lip_ap: 0.0,
+            open_to_epilarynx: 0.0,
+            f0_tune_start_hz: 330.0,
+            f0_tune_tb_y: 0.0,
+            f0_tune_lip_prot: 0.0,
+            f0_tune_lip_ap: 0.0,
+            f0_tune_larynx: 0.0,
+        }
+    }
+}
+
+impl ArticCalConfig {
+    pub fn clamped(self) -> Self {
+        ArticCalConfig {
+            tb_x_scale: clamp(self.tb_x_scale, 0.40, 1.80),
+            tb_y_scale: clamp(self.tb_y_scale, 0.40, 1.80),
+            jaw_scale: clamp(self.jaw_scale, 0.40, 1.80),
+            lip_ap_scale: clamp(self.lip_ap_scale, 0.35, 1.85),
+            lip_ap_bias: clamp(self.lip_ap_bias, -0.65, 0.85),
+            lip_prot_scale: clamp(self.lip_prot_scale, 0.00, 2.00),
+            lip_prot_bias: clamp(self.lip_prot_bias, -0.30, 0.85),
+            jaw_to_tb_x: clamp(self.jaw_to_tb_x, -0.80, 0.80),
+            back_to_tb_y: clamp(self.back_to_tb_y, -0.80, 0.80),
+            back_to_lip_prot: clamp(self.back_to_lip_prot, -0.80, 0.80),
+            back_to_lip_ap: clamp(self.back_to_lip_ap, -0.80, 0.80),
+            open_to_epilarynx: clamp(self.open_to_epilarynx, -0.55, 0.55),
+            f0_tune_start_hz: clamp(self.f0_tune_start_hz, 240.0, 480.0),
+            f0_tune_tb_y: clamp(self.f0_tune_tb_y, -0.80, 0.80),
+            f0_tune_lip_prot: clamp(self.f0_tune_lip_prot, -0.60, 0.80),
+            f0_tune_lip_ap: clamp(self.f0_tune_lip_ap, -0.60, 0.80),
+            f0_tune_larynx: clamp(self.f0_tune_larynx, -0.80, 0.80),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.tb_x_scale != 1.0
+            || self.tb_y_scale != 1.0
+            || self.jaw_scale != 1.0
+            || self.lip_ap_scale != 1.0
+            || self.lip_ap_bias != 0.0
+            || self.lip_prot_scale != 1.0
+            || self.lip_prot_bias != 0.0
+            || self.jaw_to_tb_x != 0.0
+            || self.back_to_tb_y != 0.0
+            || self.back_to_lip_prot != 0.0
+            || self.back_to_lip_ap != 0.0
+            || self.open_to_epilarynx != 0.0
+            || self.f0_tune_tb_y != 0.0
+            || self.f0_tune_lip_prot != 0.0
+            || self.f0_tune_lip_ap != 0.0
+            || self.f0_tune_larynx != 0.0
+    }
+}
+
 pub const SCOPE_POINTS: usize = 256;
 const SCOPE_LEN: usize = 4096;
 
@@ -294,6 +426,8 @@ pub struct HumanVoice {
     pub oral_anatomy: Option<OralAnatomyConfig>,
     /// F0-coupled vocal register biomechanics (M1<->M2) & LF return phase Ta (Round 11)
     pub register_ext: Option<RegisterExtConfig>,
+    /// Speaker-specific articulatory space calibration, Maeda synergies & high-F0 copertura (Round 15)
+    pub artic_cal: Option<ArticCalConfig>,
     /// Expressive singing dynamics: breath attack/release, pitch portamento, legato gap (Round 13)
     pub expression: ExpressionConfig,
     /// Optional continuous time-varying F0 curve `(t_sec, f0_hz)` sorted by time (zero-alloc render)
@@ -412,6 +546,7 @@ impl HumanVoice {
             glottis_ext: GlottisExtConfig::default(),
             oral_anatomy,
             register_ext: None,
+            artic_cal: None,
             expression: ExpressionConfig::default(),
             f0_curve: Vec::new(),
             f0_cursor: 0,
@@ -581,6 +716,12 @@ impl HumanVoice {
         self.expression = cfg.clamped();
     }
 
+    /// Configure speaker-specific biomechanical articulatory space calibration, Maeda (1990)
+    /// cross-axis muscle synergies, and generalized Sundberg (1987) high-F0 copertura.
+    pub fn set_artic_cal(&mut self, cfg: ArticCalConfig) {
+        self.artic_cal = Some(cfg.clamped());
+    }
+
     /// Set a continuous time-varying F0 trajectory `(t_sec, f0_hz)`. Values `<= 30 Hz` (e.g. `0.0`)
     /// are treated as unset and fall back to score/source pitch. Sorted ascending by time off-thread.
     pub fn set_f0_curve(&mut self, mut pts: Vec<(f64, f64)>) {
@@ -707,6 +848,46 @@ impl HumanVoice {
             }
             x.jaw = clamp(x.jaw, -0.2, 3.0);
             x.lip_prot = clamp(x.lip_prot, -0.2, 1.6);
+        }
+        if let Some(ac) = self.artic_cal
+            && ac.is_active()
+        {
+            let d_tbx = x.tb_x - NEUTRAL.tb_x;
+            let d_tby = x.tb_y - NEUTRAL.tb_y;
+            let d_jaw = x.jaw - NEUTRAL.jaw;
+            let d_lap = x.lip_ap - NEUTRAL.lip_ap;
+            let d_lpr = x.lip_prot - NEUTRAL.lip_prot;
+            let back_amt = js_max(0.0, -d_tbx);
+            let open_lip = smoothstep(0.05, 0.30, x.lip_ap);
+
+            let new_tbx = NEUTRAL.tb_x + d_tbx * ac.tb_x_scale + ac.jaw_to_tb_x * d_jaw;
+            let new_tby = NEUTRAL.tb_y + d_tby * ac.tb_y_scale + ac.back_to_tb_y * d_tbx;
+            x.tt_x += 0.35 * (new_tbx - x.tb_x);
+            x.tt_y += 0.35 * (new_tby - x.tb_y);
+            x.tb_x = new_tbx;
+            x.tb_y = new_tby;
+            x.jaw = NEUTRAL.jaw + d_jaw * ac.jaw_scale;
+            let lap_scaled = NEUTRAL.lip_ap + d_lap * ac.lip_ap_scale;
+            x.lip_ap = x.lip_ap + open_lip * ((lap_scaled - x.lip_ap) + ac.lip_ap_bias + ac.back_to_lip_ap * back_amt);
+            x.lip_prot = NEUTRAL.lip_prot + d_lpr * ac.lip_prot_scale + ac.lip_prot_bias + ac.back_to_lip_prot * back_amt;
+            if ac.open_to_epilarynx != 0.0 {
+                x.epilarynx = clamp(x.epilarynx + ac.open_to_epilarynx * d_jaw, 0.0, 1.0);
+            }
+            if self.f0 > ac.f0_tune_start_hz {
+                let u = clamp((self.f0 - ac.f0_tune_start_hz) / 220.0, 0.0, 1.0);
+                x.tb_y += ac.f0_tune_tb_y * u;
+                x.tt_y += 0.35 * ac.f0_tune_tb_y * u;
+                x.lip_prot += ac.f0_tune_lip_prot * u;
+                x.lip_ap += open_lip * ac.f0_tune_lip_ap * u;
+                if ac.f0_tune_larynx != 0.0 {
+                    x.larynx = clamp(x.larynx + ac.f0_tune_larynx * u, -1.5, 1.5);
+                }
+            }
+            x.tb_x = clamp(x.tb_x, 0.6, 5.2);
+            x.tb_y = clamp(x.tb_y, 4.2, 9.2);
+            x.jaw = clamp(x.jaw, -0.2, 3.0);
+            x.lip_ap = clamp(x.lip_ap, -0.4, 3.2);
+            x.lip_prot = clamp(x.lip_prot, -0.2, 1.8);
         }
         if let Some(rcfg) = self.register_ext
             && rcfg.is_active()

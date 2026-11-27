@@ -28,7 +28,7 @@ use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
 use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, WallExtConfig};
-use chimera::voice::human_voice::{ExpressionConfig, GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
+use chimera::voice::human_voice::{ArticCalConfig, ExpressionConfig, GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
 
@@ -910,6 +910,30 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
             fixed(cfg.reg_pressure_scale, 2),
             fixed(cfg.reg_epilarynx_shift, 2),
             fixed(cfg.reg_larynx_shift, 2),
+        );
+    }
+    if let Some(ac_val) = j.get("artic_cal").filter(|v| v.is_object()) {
+        let cfg: ArticCalConfig = serde_json::from_value(ac_val.clone())
+            .map_err(|e| format!("artic_cal: {e}"))?;
+        let cfg = cfg.clamped();
+        v.set_artic_cal(cfg);
+        println!(
+            "custom artic_cal: scale=(tbx={} tby={} jaw={} lap={} lpr={}) syn=(j2x={} b2y={} b2lpr={} b2lap={} o2e={}) cop=(@{}Hz tby={} lpr={} lap={} lar={})",
+            fixed(cfg.tb_x_scale, 2),
+            fixed(cfg.tb_y_scale, 2),
+            fixed(cfg.jaw_scale, 2),
+            fixed(cfg.lip_ap_scale, 2),
+            fixed(cfg.lip_prot_scale, 2),
+            fixed(cfg.jaw_to_tb_x, 2),
+            fixed(cfg.back_to_tb_y, 2),
+            fixed(cfg.back_to_lip_prot, 2),
+            fixed(cfg.back_to_lip_ap, 2),
+            fixed(cfg.open_to_epilarynx, 2),
+            fixed(cfg.f0_tune_start_hz, 0),
+            fixed(cfg.f0_tune_tb_y, 2),
+            fixed(cfg.f0_tune_lip_prot, 2),
+            fixed(cfg.f0_tune_lip_ap, 2),
+            fixed(cfg.f0_tune_larynx, 2),
         );
     }
     let mut legato_gap_s = 0.0f64;
