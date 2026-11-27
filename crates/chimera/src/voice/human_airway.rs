@@ -324,6 +324,72 @@ impl RadiationExtConfig {
     }
 }
 
+/// Speaker-specific nasal passage geometry and multi-paranasal sinus cavities
+/// (Maxillary + Sphenoid + Frontal; Dang, Honda & Suzuki 1994; Maeda 1982; Feng & Castelli 1996).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NasalExtConfig {
+    /// Nasal tract length multiplier (0.75..1.25, default 1.0 = 11.4·k cm).
+    #[serde(alias = "nasal_len_scale")]
+    pub nasal_len_scale: f64,
+    /// Nasal tract cross-sectional area multiplier (0.50..1.80, default 1.0).
+    #[serde(alias = "nasal_area_scale")]
+    pub nasal_area_scale: f64,
+    /// Nasal mucosal damping multiplier on WALL_NASAL resistance & viscosity (0.50..3.00, default 1.0).
+    #[serde(alias = "nasal_damping")]
+    pub nasal_damping: f64,
+    /// Maxillary sinus volume multiplier relative to body default 14.0·k³ cm³ (0.25..2.20, default 1.0).
+    #[serde(alias = "maxillary_vol_scale")]
+    pub maxillary_vol_scale: f64,
+    /// Maxillary sinus ostium neck area multiplier relative to 0.12·k² cm² (0.30..2.50, default 1.0).
+    #[serde(alias = "maxillary_neck_scale")]
+    pub maxillary_neck_scale: f64,
+    /// Sphenoid sinus cavity volume (cm³, 0.0..10.0, default 0.0 = unattached; typical adult 3.0–7.0 cm³).
+    #[serde(alias = "sphenoid_vol_cm3")]
+    pub sphenoid_vol_cm3: f64,
+    /// Sphenoid sinus ostium neck area (cm², 0.04..0.35, default 0.12).
+    #[serde(alias = "sphenoid_neck_area_cm2")]
+    pub sphenoid_neck_area_cm2: f64,
+    /// Frontal sinus cavity volume (cm³, 0.0..12.0, default 0.0 = unattached; typical adult 2.0–8.0 cm³).
+    #[serde(alias = "frontal_vol_cm3")]
+    pub frontal_vol_cm3: f64,
+    /// Frontal sinus ostium neck area (cm², 0.03..0.30, default 0.10).
+    #[serde(alias = "frontal_neck_area_cm2")]
+    pub frontal_neck_area_cm2: f64,
+}
+
+impl Default for NasalExtConfig {
+    fn default() -> Self {
+        NasalExtConfig {
+            nasal_len_scale: 1.0,
+            nasal_area_scale: 1.0,
+            nasal_damping: 1.0,
+            maxillary_vol_scale: 1.0,
+            maxillary_neck_scale: 1.0,
+            sphenoid_vol_cm3: 0.0,
+            sphenoid_neck_area_cm2: 0.12,
+            frontal_vol_cm3: 0.0,
+            frontal_neck_area_cm2: 0.10,
+        }
+    }
+}
+
+impl NasalExtConfig {
+    pub fn clamped(self) -> Self {
+        NasalExtConfig {
+            nasal_len_scale: clamp(self.nasal_len_scale, 0.75, 1.25),
+            nasal_area_scale: clamp(self.nasal_area_scale, 0.50, 1.80),
+            nasal_damping: clamp(self.nasal_damping, 0.50, 3.00),
+            maxillary_vol_scale: clamp(self.maxillary_vol_scale, 0.25, 2.20),
+            maxillary_neck_scale: clamp(self.maxillary_neck_scale, 0.30, 2.50),
+            sphenoid_vol_cm3: clamp(self.sphenoid_vol_cm3, 0.0, 10.0),
+            sphenoid_neck_area_cm2: clamp(self.sphenoid_neck_area_cm2, 0.04, 0.35),
+            frontal_vol_cm3: clamp(self.frontal_vol_cm3, 0.0, 12.0),
+            frontal_neck_area_cm2: clamp(self.frontal_neck_area_cm2, 0.03, 0.30),
+        }
+    }
+}
+
 /// Bundle of optional speaker-specific physical airway extensions.
 /// All `None` preserves the baseline engine bit-for-bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -333,6 +399,7 @@ pub struct AirwayExtensions {
     pub oral_anatomy: Option<OralAnatomyConfig>,
     pub wall_ext: Option<WallExtConfig>,
     pub radiation_ext: Option<RadiationExtConfig>,
+    pub nasal_ext: Option<NasalExtConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +431,12 @@ pub struct HumanAirway {
     pub wall_ext: Option<WallExtConfig>,
     /// Active head baffle diffraction & lip-nostril dual radiation configuration, if any.
     pub radiation_ext: Option<RadiationExtConfig>,
+    /// Optional sphenoid sinus Helmholtz side-cavity node, if attached.
+    pub sphenoid_sinus: Option<usize>,
+    /// Optional frontal sinus Helmholtz side-cavity node, if attached.
+    pub frontal_sinus: Option<usize>,
+    /// Active nasal tract & multi-paranasal sinus configuration, if any.
+    pub nasal_ext: Option<NasalExtConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -454,7 +527,7 @@ impl HumanAirway {
         Self::new_with_config(
             fs,
             body,
-            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None },
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None, nasal_ext: None },
         )
     }
 
@@ -466,6 +539,7 @@ impl HumanAirway {
         let oral_anatomy = ext.oral_anatomy.map(OralAnatomyConfig::clamped);
         let wall_ext = ext.wall_ext.map(WallExtConfig::clamped);
         let radiation_ext = ext.radiation_ext.map(RadiationExtConfig::clamped);
+        let nasal_ext = ext.nasal_ext.map(NasalExtConfig::clamped);
         let mut tract = if let Some(oa) = oral_anatomy {
             HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
         } else {
@@ -514,24 +588,54 @@ impl HumanAirway {
         let pharynx = net.add_tube(TubeSpec::new("pharynx", n_ph, 8.8 * k, Area::Uniform(3.0 * k * k)).wall(Some(wall_ph)).radiating(rad_ph).perimeter(1.25));
         let or_init_len = if or_len_scale == 1.0 { 8.3 * k } else { js_max(8.3 * k * or_len_scale, n_or as f64 * dx_stable) };
         let oral = net.add_tube(TubeSpec::new("oral", n_or, or_init_len, Area::Uniform(3.0 * k * k)).wall(Some(wall_or)).radiating(rad_or).perimeter(1.5));
-        let na_len = 11.4 * k;
-        let n_na = js_max(8.0, (na_len / js_max(dx_min, 0.5 * k)).floor()) as usize;
-        let na_areas: Vec<f64> = (0..n_na)
-            .map(|i| {
-                let u = (i as f64 + 0.5) / n_na as f64;
-                let a = if u < 0.18 {
-                    2.6
-                } else if u < 0.75 {
-                    2.0 - 0.6 * (u - 0.18)
-                } else if u < 0.9 {
-                    1.4
-                } else {
-                    1.0
-                };
-                a * k * k
-            })
-            .collect();
-        let nasal = net.add_tube(TubeSpec::new("nasal", n_na, na_len, Area::Profile(na_areas)).wall(Some(WALL_NASAL)).perimeter(3.2).viscous(2.5));
+        let (n_na, nasal, wall_na_eff) = if let Some(nx) = nasal_ext {
+            let na_len = 11.4 * k * nx.nasal_len_scale;
+            let n_na = js_max(8.0, (na_len / js_max(dx_min, 0.5 * k)).floor()) as usize;
+            let na_len_safe = js_max(na_len, n_na as f64 * dx_stable);
+            let na_areas: Vec<f64> = (0..n_na)
+                .map(|i| {
+                    let u = (i as f64 + 0.5) / n_na as f64;
+                    let a = if u < 0.18 {
+                        2.6
+                    } else if u < 0.75 {
+                        2.0 - 0.6 * (u - 0.18)
+                    } else if u < 0.9 {
+                        1.4
+                    } else {
+                        1.0
+                    };
+                    a * k * k * nx.nasal_area_scale
+                })
+                .collect();
+            let wall_na = WallParams { resistance: WALL_NASAL.resistance * nx.nasal_damping, ..WALL_NASAL };
+            let nasal = net.add_tube(
+                TubeSpec::new("nasal", n_na, na_len_safe, Area::Profile(na_areas))
+                    .wall(Some(wall_na))
+                    .perimeter(3.2)
+                    .viscous(2.5 * nx.nasal_damping),
+            );
+            (n_na, nasal, wall_na)
+        } else {
+            let na_len = 11.4 * k;
+            let n_na = js_max(8.0, (na_len / js_max(dx_min, 0.5 * k)).floor()) as usize;
+            let na_areas: Vec<f64> = (0..n_na)
+                .map(|i| {
+                    let u = (i as f64 + 0.5) / n_na as f64;
+                    let a = if u < 0.18 {
+                        2.6
+                    } else if u < 0.75 {
+                        2.0 - 0.6 * (u - 0.18)
+                    } else if u < 0.9 {
+                        1.4
+                    } else {
+                        1.0
+                    };
+                    a * k * k
+                })
+                .collect();
+            let nasal = net.add_tube(TubeSpec::new("nasal", n_na, na_len, Area::Profile(na_areas)).wall(Some(WALL_NASAL)).perimeter(3.2).viscous(2.5));
+            (n_na, nasal, WALL_NASAL)
+        };
         let piriform = piriform.map(PiriformConfig::clamped);
         let (fossa, fossa_right) = if let Some(cfg) = piriform {
             let mut wall_fo = WALL_SOFT;
@@ -653,9 +757,73 @@ impl HumanAirway {
         } else {
             None
         };
-        // maxillary sinus (Helmholtz) on the nasal cavity
-        let sinus = net.add_cavity("sinus", 14.0 * k * k * k, None);
-        net.add_port(nasal.node(js_round(n_na as f64 * 0.45) as usize), sinus, PortSpec::new(0.12 * k * k, 0.5 * k).kinetic(0.0, 0.0).no_half_sections());
+        // Paranasal sinuses (Helmholtz side-cavities) on the nasal passage
+        let (sphenoid_sinus, frontal_sinus) = if let Some(nx) = nasal_ext {
+            // 1) Maxillary sinus (always present, body-scaled & speaker-adjustable)
+            let max_vol = 14.0 * k * k * k * nx.maxillary_vol_scale;
+            let max_cav_len = js_max(cbrt(max_vol), dx_stable);
+            let max_cav_area = max_vol / max_cav_len;
+            let sinus = net.add_tube(TubeSpec::new("sinus", 1, max_cav_len, Area::Uniform(max_cav_area)).wall(None).perimeter(1.2)).first_node();
+            let max_neck_a = 0.12 * k * k * nx.maxillary_neck_scale;
+            let max_neck_l = 0.5 * k;
+            let max_l_min = (C_SOUND * C_SOUND * max_neck_a) / (1.44 * fs * fs * max_vol);
+            let max_neck_l_eff = js_max(max_neck_l, max_l_min);
+            net.add_port(
+                nasal.node(js_round(n_na as f64 * 0.45) as usize),
+                sinus,
+                PortSpec::new(max_neck_a, max_neck_l_eff).kinetic(0.0, 0.0).no_half_sections(),
+            );
+
+            let max_tap = n_na.saturating_sub(2).max(1);
+            // 2) Sphenoid sinus (posterior nasal branch, ~1.0-2.2 kHz pole-zero pair)
+            let sph_node = if nx.sphenoid_vol_cm3 >= 0.05 {
+                let vol = nx.sphenoid_vol_cm3;
+                let cav_len = js_max(cbrt(vol), dx_stable);
+                let cav_area = vol / cav_len;
+                let sph_tube = net.add_tube(TubeSpec::new("sphenoid_sinus", 1, cav_len, Area::Uniform(cav_area)).wall(Some(wall_na_eff)).perimeter(1.2));
+                let neck_a = nx.sphenoid_neck_area_cm2;
+                let neck_l = 0.45 * k;
+                let l_min_stable = (C_SOUND * C_SOUND * neck_a) / (1.44 * fs * fs * vol);
+                let neck_l_eff = js_max(neck_l, l_min_stable);
+                let tap_idx = (js_round(n_na as f64 * 0.18) as usize).clamp(1, max_tap);
+                net.add_port(
+                    nasal.node(tap_idx),
+                    sph_tube.first_node(),
+                    PortSpec::new(neck_a, neck_l_eff).kinetic(0.0, 0.0).no_half_sections(),
+                );
+                Some(sph_tube.first_node())
+            } else {
+                None
+            };
+
+            // 3) Frontal sinus (anterosuperior nasal branch via nasofrontal duct, ~1.2-2.8 kHz)
+            let fr_node = if nx.frontal_vol_cm3 >= 0.05 {
+                let vol = nx.frontal_vol_cm3;
+                let cav_len = js_max(cbrt(vol), dx_stable);
+                let cav_area = vol / cav_len;
+                let fr_tube = net.add_tube(TubeSpec::new("frontal_sinus", 1, cav_len, Area::Uniform(cav_area)).wall(Some(wall_na_eff)).perimeter(1.2));
+                let neck_a = nx.frontal_neck_area_cm2;
+                let neck_l = 0.60 * k;
+                let l_min_stable = (C_SOUND * C_SOUND * neck_a) / (1.44 * fs * fs * vol);
+                let neck_l_eff = js_max(neck_l, l_min_stable);
+                let tap_idx = (js_round(n_na as f64 * 0.62) as usize).clamp(1, max_tap);
+                net.add_port(
+                    nasal.node(tap_idx),
+                    fr_tube.first_node(),
+                    PortSpec::new(neck_a, neck_l_eff).kinetic(0.0, 0.0).no_half_sections(),
+                );
+                Some(fr_tube.first_node())
+            } else {
+                None
+            };
+
+            (sph_node, fr_node)
+        } else {
+            // maxillary sinus (Helmholtz) on the nasal cavity
+            let sinus = net.add_cavity("sinus", 14.0 * k * k * k, None);
+            net.add_port(nasal.node(js_round(n_na as f64 * 0.45) as usize), sinus, PortSpec::new(0.12 * k * k, 0.5 * k).kinetic(0.0, 0.0).no_half_sections());
+            (None, None)
+        };
         let rad_lips = net.add_radiation(oral.last_node());
         let rad_nose = net.add_radiation(nasal.last_node());
         net.finalize();
@@ -685,6 +853,9 @@ impl HumanAirway {
             oral_anatomy,
             wall_ext,
             radiation_ext,
+            sphenoid_sinus,
+            frontal_sinus,
+            nasal_ext,
             lungs,
             lung_port,
             lung_port_excess,

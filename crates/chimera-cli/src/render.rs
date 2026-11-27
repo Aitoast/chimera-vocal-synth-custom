@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::GlottisExtConfig;
-use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, WallExtConfig};
+use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, WallExtConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -746,11 +746,39 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
+    let nasal_ext = j.get("nasal_ext").and_then(|val| val.as_object()).map(|nx| {
+        let def = NasalExtConfig::default();
+        let cfg = NasalExtConfig {
+            nasal_len_scale: nx.get("nasal_len_scale").and_then(|x| x.as_f64()).unwrap_or(def.nasal_len_scale),
+            nasal_area_scale: nx.get("nasal_area_scale").and_then(|x| x.as_f64()).unwrap_or(def.nasal_area_scale),
+            nasal_damping: nx.get("nasal_damping").and_then(|x| x.as_f64()).unwrap_or(def.nasal_damping),
+            maxillary_vol_scale: nx.get("maxillary_vol_scale").and_then(|x| x.as_f64()).unwrap_or(def.maxillary_vol_scale),
+            maxillary_neck_scale: nx.get("maxillary_neck_scale").and_then(|x| x.as_f64()).unwrap_or(def.maxillary_neck_scale),
+            sphenoid_vol_cm3: nx.get("sphenoid_vol_cm3").and_then(|x| x.as_f64()).unwrap_or(def.sphenoid_vol_cm3),
+            sphenoid_neck_area_cm2: nx.get("sphenoid_neck_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.sphenoid_neck_area_cm2),
+            frontal_vol_cm3: nx.get("frontal_vol_cm3").and_then(|x| x.as_f64()).unwrap_or(def.frontal_vol_cm3),
+            frontal_neck_area_cm2: nx.get("frontal_neck_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.frontal_neck_area_cm2),
+        }
+        .clamped();
+        println!(
+            "custom nasal_ext: tract=(L={}x, A={}x, damp={}x) max=(V={}x, neck={}x) sph=({}cm3, {}cm2) fr=({}cm3, {}cm2)",
+            fixed(cfg.nasal_len_scale, 2),
+            fixed(cfg.nasal_area_scale, 2),
+            fixed(cfg.nasal_damping, 2),
+            fixed(cfg.maxillary_vol_scale, 2),
+            fixed(cfg.maxillary_neck_scale, 2),
+            fixed(cfg.sphenoid_vol_cm3, 2),
+            fixed(cfg.sphenoid_neck_area_cm2, 2),
+            fixed(cfg.frontal_vol_cm3, 2),
+            fixed(cfg.frontal_neck_area_cm2, 2),
+        );
+        cfg
+    });
     let mut v = HumanVoice::new_with_config(
         FS,
         b,
         oversample,
-        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext },
+        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext },
     );
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];

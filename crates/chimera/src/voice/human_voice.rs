@@ -298,7 +298,7 @@ impl HumanVoice {
             fs_out,
             body,
             oversample,
-            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None },
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None, nasal_ext: None },
         )
     }
 

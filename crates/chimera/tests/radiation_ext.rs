@@ -198,6 +198,7 @@ fn radiation_ext_with_all_6_extensions_holds_across_rates_extremes_and_block_siz
             ..Default::default()
         }),
         radiation_ext: None,
+        ..Default::default()
     };
     let gext = GlottisExtConfig {
         opening_power: 1.2,
