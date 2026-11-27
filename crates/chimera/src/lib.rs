@@ -24,6 +24,8 @@ pub mod sources {
     pub mod valves;
 }
 
+pub use sources::glottis::RegisterExtConfig;
+
 pub mod control {
     pub mod articulators;
     pub mod beat_player;

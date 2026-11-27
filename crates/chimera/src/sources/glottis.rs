@@ -7,7 +7,7 @@
 //!  - transglottal pressure must exceed the phonation threshold (≈2–3 cmH₂O),
 //!  - wide abduction (voiceless consonants, /h/) stops vibration.
 
-use crate::math::{Drift, PI, Rng, TAU, clamp, cos, exp, js_max, js_min, pow, sin, smoothstep, tanh};
+use crate::math::{Drift, PI, Rng, TAU, clamp, cos, exp, js_max, js_min, ln, pow, sin, smoothstep, tanh};
 use crate::physics::CM_H2O;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,97 @@ impl GlottisExtConfig {
             jet_phase_mod: clamp(self.jet_phase_mod, 0.0, 1.0),
         }
     }
+}
+
+/// F0-coupled vocal register biomechanics (M1 chest <-> M2 head/falsetto CT/TA transition)
+/// and LF exponential mucosal zippering return phase (Fant et al. 1985; Titze 1994; Henrich et al. 2005).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RegisterExtConfig {
+    /// Baseline LF return-phase time constant as a fraction of glottal period (0.0..0.22, default 0.0 = legacy bit-exact).
+    #[serde(alias = "return_phase_ta")]
+    pub return_phase_ta: f64,
+    /// Speaker M1<->M2 register transition center frequency (passaggio, Hz, 160.0..650.0, default 380.0).
+    #[serde(alias = "passaggio_hz")]
+    pub passaggio_hz: f64,
+    /// Smoothness width of logistic register transition in semitones (1.5..14.0, default 4.0).
+    #[serde(alias = "transition_st")]
+    pub transition_st: f64,
+    /// Upper-register (M2) return-phase Ta shift (-0.12..0.22, default 0.0).
+    #[serde(alias = "reg_ta_add")]
+    pub reg_ta_add: f64,
+    /// Upper-register (M2) open quotient shift (-0.20..0.25, default 0.0).
+    #[serde(alias = "reg_oq_shift")]
+    pub reg_oq_shift: f64,
+    /// Upper-register (M2) pulse skew shift (-0.28..0.15, default 0.0).
+    #[serde(alias = "reg_skew_shift")]
+    pub reg_skew_shift: f64,
+    /// Upper-register (M2) cartilaginous posterior chink addition (cm², 0.0..0.05, default 0.0).
+    #[serde(alias = "reg_chink_add")]
+    pub reg_chink_add: f64,
+    /// Upper-register (M2) subglottal lung pressure multiplier offset (-0.45..0.55, default 0.0).
+    /// Effective p_lung *= (1.0 + reg * reg_pressure_scale).
+    #[serde(alias = "reg_pressure_scale")]
+    pub reg_pressure_scale: f64,
+    /// Upper-register (M2) epilarynx narrowing shift (-0.45..0.45, default 0.0).
+    #[serde(alias = "reg_epilarynx_shift")]
+    pub reg_epilarynx_shift: f64,
+    /// Upper-register (M2) larynx height shift (cm, -0.60..0.60, default 0.0).
+    #[serde(alias = "reg_larynx_shift")]
+    pub reg_larynx_shift: f64,
+}
+
+impl Default for RegisterExtConfig {
+    fn default() -> Self {
+        RegisterExtConfig {
+            return_phase_ta: 0.0,
+            passaggio_hz: 380.0,
+            transition_st: 4.0,
+            reg_ta_add: 0.0,
+            reg_oq_shift: 0.0,
+            reg_skew_shift: 0.0,
+            reg_chink_add: 0.0,
+            reg_pressure_scale: 0.0,
+            reg_epilarynx_shift: 0.0,
+            reg_larynx_shift: 0.0,
+        }
+    }
+}
+
+impl RegisterExtConfig {
+    pub fn clamped(self) -> Self {
+        RegisterExtConfig {
+            return_phase_ta: clamp(self.return_phase_ta, 0.0, 0.22),
+            passaggio_hz: clamp(self.passaggio_hz, 160.0, 650.0),
+            transition_st: clamp(self.transition_st, 1.5, 14.0),
+            reg_ta_add: clamp(self.reg_ta_add, -0.12, 0.22),
+            reg_oq_shift: clamp(self.reg_oq_shift, -0.20, 0.25),
+            reg_skew_shift: clamp(self.reg_skew_shift, -0.28, 0.15),
+            reg_chink_add: clamp(self.reg_chink_add, 0.0, 0.05),
+            reg_pressure_scale: clamp(self.reg_pressure_scale, -0.45, 0.55),
+            reg_epilarynx_shift: clamp(self.reg_epilarynx_shift, -0.45, 0.45),
+            reg_larynx_shift: clamp(self.reg_larynx_shift, -0.60, 0.60),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.return_phase_ta > 0.0
+            || self.reg_ta_add != 0.0
+            || self.reg_oq_shift != 0.0
+            || self.reg_skew_shift != 0.0
+            || self.reg_chink_add > 0.0
+            || self.reg_pressure_scale != 0.0
+            || self.reg_epilarynx_shift != 0.0
+            || self.reg_larynx_shift != 0.0
+    }
+}
+
+/// Logistic M1 (chest, 0) <-> M2 (head/falsetto, 1) register blend as a function of instantaneous F0.
+#[inline]
+pub fn register_blend(f0: f64, cfg: RegisterExtConfig) -> f64 {
+    let st = 12.0 * ln(js_max(40.0, f0) / cfg.passaggio_hz) / ln(2.0);
+    1.0 / (1.0 + exp(-clamp(st / cfg.transition_st, -12.0, 12.0)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,6 +226,8 @@ pub struct ParametricGlottis {
     pub params: GlottisParams,
     /// Speaker-specific glottal physics extensions (Round 04; default is bit-exact legacy)
     pub ext: GlottisExtConfig,
+    /// F0-coupled vocal register biomechanics & LF exponential return phase (Round 11; None/inactive is bit-exact legacy)
+    pub register_ext: Option<RegisterExtConfig>,
     phase: f64,
     cycle_amp: f64,
     cycle_period_scale: f64,
@@ -180,6 +273,7 @@ impl ParametricGlottis {
             fs,
             params: DEFAULT_GLOTTIS,
             ext: GlottisExtConfig::default(),
+            register_ext: None,
             phase: 0.0,
             cycle_amp: 1.0,
             cycle_period_scale: 1.0,
@@ -246,9 +340,19 @@ impl ParametricGlottis {
         }
         self.f0_now = f0;
 
+        // Round 11: optional F0-coupled register biomechanics (M1 <-> M2) & LF return phase Ta
+        let reg_active = match &self.register_ext {
+            Some(rcfg) if rcfg.is_active() => Some((rcfg, register_blend(f0, *rcfg))),
+            _ => None,
+        };
+        let chink_eff = match reg_active {
+            Some((rcfg, reg)) if rcfg.reg_chink_add > 0.0 => p.chink + reg * rcfg.reg_chink_add,
+            _ => p.chink,
+        };
+
         // voicing gate: pressure above threshold, adduction sufficient, not forcibly closed
         let pressure_gate = smoothstep(self.threshold * 0.8, self.threshold * 1.6, self.dp_sm);
-        let adduct_gate = 1.0 - smoothstep(0.08, 0.22, self.static_sm - p.chink);
+        let adduct_gate = 1.0 - smoothstep(0.08, 0.22, self.static_sm - chink_eff);
         let target = pressure_gate * adduct_gate * (1.0 - self.closure_sm);
         self.voicing_sm += self.voice_coef * (target - self.voicing_sm);
         self.voicing = self.voicing_sm;
@@ -284,16 +388,32 @@ impl ParametricGlottis {
         // pulse shape within the cycle
         let mut oq = clamp(p.open_quotient - 0.18 * (p.effort - 0.5), 0.25, 0.98);
         // the chink is left out: it's a gap behind folds that still meet
-        oq = js_min(0.98, oq + p.open_with_abduction * js_max(0.0, self.static_sm - p.chink));
+        oq = js_min(0.98, oq + p.open_with_abduction * js_max(0.0, self.static_sm - chink_eff));
         if p.fry > 0.0 {
             oq = oq * (1.0 - p.fry) + 0.28 * p.fry;
         }
+        let (skew_eff, ta_eff) = if let Some((rcfg, reg)) = reg_active {
+            if rcfg.reg_oq_shift != 0.0 {
+                oq = clamp(oq + reg * rcfg.reg_oq_shift, 0.25, 0.98);
+            }
+            let sk = if rcfg.reg_skew_shift != 0.0 {
+                clamp(p.skew + reg * rcfg.reg_skew_shift, 0.30, 0.90)
+            } else {
+                p.skew
+            };
+            let ta = clamp(rcfg.return_phase_ta + reg * rcfg.reg_ta_add, 0.0, 0.26);
+            (sk, ta)
+        } else {
+            (p.skew, 0.0)
+        };
         let ext = self.ext;
         let eval_shape = |ph: f64, oq_v: f64| -> f64 {
-            if ext.opening_power == 1.0 && ext.closing_power == 1.0 {
-                shape(ph, oq_v, p.skew, p.closure_sharpness)
+            if ta_eff > 1e-5 {
+                shape_lf(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power, ta_eff)
+            } else if ext.opening_power == 1.0 && ext.closing_power == 1.0 {
+                shape(ph, oq_v, skew_eff, p.closure_sharpness)
             } else {
-                shape_ext(ph, oq_v, p.skew, p.closure_sharpness, ext.opening_power, ext.closing_power)
+                shape_ext(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power)
             }
         };
         let mut pulse = if ext.fold_asymmetry > 0.0 {
@@ -318,7 +438,7 @@ impl ParametricGlottis {
         let sc = self.sm_coef;
         self.amp_sm += sc * (p.amplitude * effort_scale - self.amp_sm);
         self.closure_sm += sc * (p.closure - self.closure_sm);
-        self.static_sm += sc * (p.abduction + p.chink - self.static_sm);
+        self.static_sm += sc * (p.abduction + chink_eff - self.static_sm);
         let mut vib = self.amp_sm * self.cycle_amp * self.voicing_sm * pulse;
         // Nonlinear Level-2 source-tract acoustic pressure coupling (Titze 2008):
         // bounded mucosal cover deflection driven by AC transglottal pressure ripple (dp - dp_sm).
@@ -406,4 +526,39 @@ fn shape_ext(ph: f64, oq: f64, skew: f64, sharp: f64, open_pow: f64, close_pow: 
     let hard = cos(0.5 * PI * u);
     let base = soft + (hard - soft) * sharp;
     if close_pow == 1.0 { base } else { pow(js_max(0.0, base), close_pow) }
+}
+
+/// Extended LF normalised area pulse with continuous C0 exponential mucosal-zippering return phase
+/// (Fant, Liljencrants & Lin 1985; spectral corner F_a = f_0 / (2π·Ta)).
+#[inline]
+pub fn shape_lf(ph: f64, oq: f64, skew: f64, sharp: f64, open_pow: f64, close_pow: f64, ta: f64) -> f64 {
+    if ta <= 1e-5 {
+        return if open_pow == 1.0 && close_pow == 1.0 {
+            shape(ph, oq, skew, sharp)
+        } else {
+            shape_ext(ph, oq, skew, sharp, open_pow, close_pow)
+        };
+    }
+    let a_knee = clamp(ta * 2.2, 0.0, 0.42);
+    if ph < oq {
+        let t = ph / oq;
+        let s = clamp(skew, 0.3, 0.9);
+        if t < s {
+            let base = 0.5 - 0.5 * cos((PI * t) / s);
+            return if open_pow == 1.0 { base } else { pow(js_max(0.0, base), open_pow) };
+        }
+        let u = (t - s) / (1.0 - s);
+        let soft = 0.5 + 0.5 * cos(PI * u);
+        let hard = cos(0.5 * PI * u);
+        let raw = soft + (hard - soft) * sharp;
+        let close_raw = if close_pow == 1.0 { raw } else { pow(js_max(0.0, raw), close_pow) };
+        return a_knee + (1.0 - a_knee) * close_raw;
+    }
+    let t_rem = 1.0 - oq;
+    if t_rem <= 1e-4 {
+        return 0.0;
+    }
+    let alpha = 1.0 / js_max(0.008, ta);
+    let e_end = exp(-alpha * t_rem);
+    js_max(0.0, a_knee * (exp(-alpha * (ph - oq)) - e_end) / js_max(1e-9, 1.0 - e_end))
 }

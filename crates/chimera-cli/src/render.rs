@@ -26,7 +26,7 @@ use chimera::phonetics::mandarin::{MandarinLexicon, is_han};
 use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
-use chimera::sources::glottis::GlottisExtConfig;
+use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
 use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, WallExtConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
@@ -850,6 +850,36 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
             fixed(cfg.jet_noise_gain, 2),
             fixed(cfg.jet_noise_lp_hz, 0),
             fixed(cfg.jet_phase_mod, 2),
+        );
+    }
+    if let Some(re) = j.get("register_ext").and_then(|val| val.as_object()) {
+        let def = RegisterExtConfig::default();
+        let cfg = RegisterExtConfig {
+            return_phase_ta: re.get("return_phase_ta").and_then(|x| x.as_f64()).unwrap_or(def.return_phase_ta),
+            passaggio_hz: re.get("passaggio_hz").and_then(|x| x.as_f64()).unwrap_or(def.passaggio_hz),
+            transition_st: re.get("transition_st").and_then(|x| x.as_f64()).unwrap_or(def.transition_st),
+            reg_ta_add: re.get("reg_ta_add").and_then(|x| x.as_f64()).unwrap_or(def.reg_ta_add),
+            reg_oq_shift: re.get("reg_oq_shift").and_then(|x| x.as_f64()).unwrap_or(def.reg_oq_shift),
+            reg_skew_shift: re.get("reg_skew_shift").and_then(|x| x.as_f64()).unwrap_or(def.reg_skew_shift),
+            reg_chink_add: re.get("reg_chink_add").and_then(|x| x.as_f64()).unwrap_or(def.reg_chink_add),
+            reg_pressure_scale: re.get("reg_pressure_scale").and_then(|x| x.as_f64()).unwrap_or(def.reg_pressure_scale),
+            reg_epilarynx_shift: re.get("reg_epilarynx_shift").and_then(|x| x.as_f64()).unwrap_or(def.reg_epilarynx_shift),
+            reg_larynx_shift: re.get("reg_larynx_shift").and_then(|x| x.as_f64()).unwrap_or(def.reg_larynx_shift),
+        }
+        .clamped();
+        v.set_register_ext(cfg);
+        println!(
+            "custom register_ext: ta={} pass={}Hz ({}st) dTa={} dOQ={} dSkew={} dChink={} dP={} dEpi={} dLar={}",
+            fixed(cfg.return_phase_ta, 3),
+            fixed(cfg.passaggio_hz, 0),
+            fixed(cfg.transition_st, 1),
+            fixed(cfg.reg_ta_add, 3),
+            fixed(cfg.reg_oq_shift, 3),
+            fixed(cfg.reg_skew_shift, 3),
+            fixed(cfg.reg_chink_add, 4),
+            fixed(cfg.reg_pressure_scale, 2),
+            fixed(cfg.reg_epilarynx_shift, 2),
+            fixed(cfg.reg_larynx_shift, 2),
         );
     }
     let (mut t, mut k, mut end) = (t0, 0usize, 0.0f64);

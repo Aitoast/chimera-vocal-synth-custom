@@ -10,7 +10,7 @@ use crate::control::articulators::ArticulatorBank;
 use crate::control::score::{Blended, ControlKey, Gesture, GestureScore, Label, N_CONTROL};
 use crate::math::{PI, clamp, exp, js_max, js_min, js_sign, js_trunc_i32, pow, sqrt, tanh};
 use crate::physics::CM_H2O;
-use crate::sources::glottis::GlottisExtConfig;
+use crate::sources::glottis::{GlottisExtConfig, RegisterExtConfig, register_blend};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,6 +250,8 @@ pub struct HumanVoice {
     pub glottis_ext: GlottisExtConfig,
     /// speaker-specific oral/palatal anatomy, tongue/jaw habits & F0-jaw tuning (Round 06)
     pub oral_anatomy: Option<OralAnatomyConfig>,
+    /// F0-coupled vocal register biomechanics (M1<->M2) & LF return phase Ta (Round 11)
+    pub register_ext: Option<RegisterExtConfig>,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -359,6 +361,7 @@ impl HumanVoice {
             glottis_override: GlottisOverride::default(),
             glottis_ext: GlottisExtConfig::default(),
             oral_anatomy,
+            register_ext: None,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -510,6 +513,14 @@ impl HumanVoice {
         self.apply_source();
     }
 
+    /// Configure F0-coupled vocal register biomechanics (M1<->M2 CT/TA transition) and LF
+    /// exponential mucosal-zippering return phase (Ta). Inactive/default preserves bit-exact output.
+    pub fn set_register_ext(&mut self, cfg: RegisterExtConfig) {
+        let cfg = cfg.clamped();
+        self.register_ext = Some(cfg);
+        self.glottis.register_ext = Some(cfg);
+    }
+
     #[inline]
     fn with_resonance_bias(&self, mut x: crate::anatomy::human::HumanArtic) -> crate::anatomy::human::HumanArtic {
         let b = self.resonance_bias;
@@ -559,6 +570,18 @@ impl HumanVoice {
             }
             x.jaw = clamp(x.jaw, -0.2, 3.0);
             x.lip_prot = clamp(x.lip_prot, -0.2, 1.6);
+        }
+        if let Some(rcfg) = self.register_ext
+            && rcfg.is_active()
+            && (rcfg.reg_epilarynx_shift != 0.0 || rcfg.reg_larynx_shift != 0.0)
+        {
+            let reg = register_blend(self.f0, rcfg);
+            if rcfg.reg_epilarynx_shift != 0.0 {
+                x.epilarynx = clamp(x.epilarynx + reg * rcfg.reg_epilarynx_shift, 0.0, 1.0);
+            }
+            if rcfg.reg_larynx_shift != 0.0 {
+                x.larynx = clamp(x.larynx + reg * rcfg.reg_larynx_shift, -1.5, 1.5);
+            }
         }
         x
     }
@@ -728,14 +751,24 @@ impl HumanVoice {
         crate::airway::network::tiny(&mut self.dc_y);
         crate::airway::network::tiny(&mut self.lim_env);
         crate::airway::network::tiny(&mut self.lung_flow);
-        self.p_lung = self.source.pressure * CM_H2O * self.gate;
+        let p_eff = if let Some(rcfg) = self.register_ext
+            && rcfg.is_active()
+            && rcfg.reg_pressure_scale != 0.0
+        {
+            let reg = register_blend(self.f0, rcfg);
+            let p_scale = clamp(1.0 + reg * rcfg.reg_pressure_scale, 0.45, 1.65);
+            self.source.pressure * p_scale
+        } else {
+            self.source.pressure
+        };
+        self.p_lung = p_eff * CM_H2O * self.gate;
         if self.p_lung == 0.0 {
             crate::airway::network::tiny(&mut self.p_lung_now);
         }
         self.p_lung_step = (self.p_lung - self.p_lung_now) / self.ctrl_every as f64;
         // vocal effort follows the pressure actually applied: a harder breath (a louder sung note)
         // gives wider, sharper-closing pulses, as in real phonation, not just more flow
-        self.glottis.params.effort = effort_at(self.source.pressure * self.gate);
+        self.glottis.params.effort = effort_at(p_eff * self.gate);
         // pitch glide
         let g = js_max(0.002, if self.score_f0.is_some() { 0.03 } else { self.source.glide });
         self.f0 *= pow(f0_target / self.f0, 1.0 - exp(-dt / g));
