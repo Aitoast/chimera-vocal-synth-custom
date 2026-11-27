@@ -390,6 +390,92 @@ impl NasalExtConfig {
     }
 }
 
+/// Deformable muscular-hydrostat tongue anatomy, 3D cross-sectional area-law exponents
+/// (tongue grooving / sulcus), and sublingual cavity side-branch
+/// (Maeda 1990; Stevens 1998; Espy-Wilson et al. 2000; Birkholz 2013).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TongueExtConfig {
+    /// Horizontal semi-axis multiplier of the tongue body ellipsoid (0.75..1.30, default 1.0 = rigid circle).
+    #[serde(alias = "aspect_x")]
+    pub aspect_x: f64,
+    /// Vertical semi-axis multiplier of the tongue body ellipsoid (0.75..1.30, default 1.0 = rigid circle).
+    #[serde(alias = "aspect_y")]
+    pub aspect_y: f64,
+    /// Independent posterior/velar dorsum hump radial offset at ~145° (cm, -0.55..0.55, default 0.0).
+    #[serde(alias = "back_bulge_cm")]
+    pub back_bulge_cm: f64,
+    /// Independent anterior/palatal dorsum hump radial offset at ~82° (cm, -0.55..0.55, default 0.0).
+    #[serde(alias = "front_bulge_cm")]
+    pub front_bulge_cm: f64,
+    /// Tongue blade arch / lift offset on the blade Bezier control point (cm, -0.45..0.55, default 0.0).
+    #[serde(alias = "blade_lift_cm")]
+    pub blade_lift_cm: f64,
+    /// Speaker resting tongue-root advance (+) / retraction (−) bias (cm, -0.60..0.60, default 0.0).
+    #[serde(alias = "root_bias_cm")]
+    pub root_bias_cm: f64,
+    /// 3D oral/front cross-section power-law exponent β in A = α·d^β (1.05..1.85, default 1.40).
+    /// Reflects tongue central groove (sulcus) and cheek-palate width profile.
+    #[serde(alias = "oral_area_beta")]
+    pub oral_area_beta: f64,
+    /// 3D pharyngeal cross-section power-law exponent β in A = α·d^β (1.05..1.85, default 1.40).
+    #[serde(alias = "pharynx_area_beta")]
+    pub pharynx_area_beta: f64,
+    /// Sublingual cavity (pocket beneath raised tongue blade behind lower incisors) volume (cm³, 0.0..2.5; < 0.02 disables).
+    #[serde(alias = "sublingual_vol_cm3")]
+    pub sublingual_vol_cm3: f64,
+    /// Sublingual cavity neck coupling area (cm², 0.08..0.80, default 0.30).
+    #[serde(alias = "sublingual_neck_area_cm2")]
+    pub sublingual_neck_area_cm2: f64,
+}
+
+impl Default for TongueExtConfig {
+    fn default() -> Self {
+        TongueExtConfig {
+            aspect_x: 1.0,
+            aspect_y: 1.0,
+            back_bulge_cm: 0.0,
+            front_bulge_cm: 0.0,
+            blade_lift_cm: 0.0,
+            root_bias_cm: 0.0,
+            oral_area_beta: 1.40,
+            pharynx_area_beta: 1.40,
+            sublingual_vol_cm3: 0.0,
+            sublingual_neck_area_cm2: 0.30,
+        }
+    }
+}
+
+impl TongueExtConfig {
+    pub fn clamped(self) -> Self {
+        TongueExtConfig {
+            aspect_x: clamp(self.aspect_x, 0.75, 1.30),
+            aspect_y: clamp(self.aspect_y, 0.75, 1.30),
+            back_bulge_cm: clamp(self.back_bulge_cm, -0.55, 0.55),
+            front_bulge_cm: clamp(self.front_bulge_cm, -0.55, 0.55),
+            blade_lift_cm: clamp(self.blade_lift_cm, -0.45, 0.55),
+            root_bias_cm: clamp(self.root_bias_cm, -0.60, 0.60),
+            oral_area_beta: clamp(self.oral_area_beta, 1.05, 1.85),
+            pharynx_area_beta: clamp(self.pharynx_area_beta, 1.05, 1.85),
+            sublingual_vol_cm3: clamp(self.sublingual_vol_cm3, 0.0, 2.5),
+            sublingual_neck_area_cm2: clamp(self.sublingual_neck_area_cm2, 0.08, 0.80),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.aspect_x != 1.0
+            || self.aspect_y != 1.0
+            || self.back_bulge_cm != 0.0
+            || self.front_bulge_cm != 0.0
+            || self.blade_lift_cm != 0.0
+            || self.root_bias_cm != 0.0
+            || self.oral_area_beta != 1.40
+            || self.pharynx_area_beta != 1.40
+            || self.sublingual_vol_cm3 >= 0.02
+    }
+}
+
 /// Bundle of optional speaker-specific physical airway extensions.
 /// All `None` preserves the baseline engine bit-for-bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -400,6 +486,7 @@ pub struct AirwayExtensions {
     pub wall_ext: Option<WallExtConfig>,
     pub radiation_ext: Option<RadiationExtConfig>,
     pub nasal_ext: Option<NasalExtConfig>,
+    pub tongue_ext: Option<TongueExtConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -437,6 +524,10 @@ pub struct HumanAirway {
     pub frontal_sinus: Option<usize>,
     /// Active nasal tract & multi-paranasal sinus configuration, if any.
     pub nasal_ext: Option<NasalExtConfig>,
+    /// Optional sublingual cavity Helmholtz side-cavity node, if attached.
+    pub sublingual: Option<usize>,
+    /// Active deformable hydrostat tongue & 3D area-law configuration, if any.
+    pub tongue_ext: Option<TongueExtConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -527,7 +618,7 @@ impl HumanAirway {
         Self::new_with_config(
             fs,
             body,
-            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None, nasal_ext: None },
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None, nasal_ext: None, tongue_ext: None },
         )
     }
 
@@ -540,6 +631,7 @@ impl HumanAirway {
         let wall_ext = ext.wall_ext.map(WallExtConfig::clamped);
         let radiation_ext = ext.radiation_ext.map(RadiationExtConfig::clamped);
         let nasal_ext = ext.nasal_ext.map(NasalExtConfig::clamped);
+        let tongue_ext = ext.tongue_ext.map(TongueExtConfig::clamped);
         let mut tract = if let Some(oa) = oral_anatomy {
             HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
         } else {
@@ -548,6 +640,22 @@ impl HumanAirway {
         if let Some(lex) = larynx_ext {
             tract.epilarynx_len_scale = lex.epilarynx_len_scale;
             tract.epilarynx_area_scale = lex.epilarynx_area_scale;
+        }
+        if let Some(tx) = tongue_ext {
+            tract.tongue_aspect_x = tx.aspect_x;
+            tract.tongue_aspect_y = tx.aspect_y;
+            tract.tongue_back_bulge = tx.back_bulge_cm;
+            tract.tongue_front_bulge = tx.front_bulge_cm;
+            tract.tongue_blade_lift = tx.blade_lift_cm;
+            tract.tongue_root_bias = tx.root_bias_cm;
+            if tx.oral_area_beta != 1.40 {
+                tract.area_law.oral.1 = tx.oral_area_beta;
+                tract.area_law.ahead.1 = tx.oral_area_beta;
+                tract.area_law.front.1 = tx.oral_area_beta;
+            }
+            if tx.pharynx_area_beta != 1.40 {
+                tract.area_law.pharynx.1 = tx.pharynx_area_beta;
+            }
         }
         let mut net = AirwayNetwork::new(fs);
         if let Some(wx) = wall_ext {
@@ -757,6 +865,29 @@ impl HumanAirway {
         } else {
             None
         };
+        // Optional sublingual cavity Helmholtz side-branch (beneath tongue blade behind lower incisors)
+        let sublingual = if let Some(tx) = tongue_ext {
+            if tx.sublingual_vol_cm3 >= 0.02 {
+                let vol = tx.sublingual_vol_cm3;
+                let cav_len = js_max(cbrt(vol), dx_stable);
+                let cav_area = vol / cav_len;
+                let sub_tube = net.add_tube(TubeSpec::new("sublingual", 1, cav_len, Area::Uniform(cav_area)).wall(Some(wall_or)).perimeter(1.3));
+                let neck_area = tx.sublingual_neck_area_cm2 * k * k;
+                let neck_len = 0.35 * k;
+                let l_min_stable = (C_SOUND * C_SOUND * neck_area) / (1.44 * fs * fs * vol);
+                let neck_len_eff = js_max(neck_len, l_min_stable);
+                net.add_port(
+                    oral.node(n_or.saturating_sub(3)),
+                    sub_tube.first_node(),
+                    PortSpec::new(neck_area, neck_len_eff).kinetic(0.0, 0.0).no_half_sections(),
+                );
+                Some(sub_tube.first_node())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Paranasal sinuses (Helmholtz side-cavities) on the nasal passage
         let (sphenoid_sinus, frontal_sinus) = if let Some(nx) = nasal_ext {
             // 1) Maxillary sinus (always present, body-scaled & speaker-adjustable)
@@ -856,6 +987,8 @@ impl HumanAirway {
             sphenoid_sinus,
             frontal_sinus,
             nasal_ext,
+            sublingual,
+            tongue_ext,
             lungs,
             lung_port,
             lung_port_excess,

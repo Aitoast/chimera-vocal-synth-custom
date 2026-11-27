@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
-use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, WallExtConfig};
+use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, WallExtConfig};
 use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -774,11 +774,41 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
+    let tongue_ext = j.get("tongue_ext").and_then(|val| val.as_object()).map(|tx| {
+        let def = TongueExtConfig::default();
+        let cfg = TongueExtConfig {
+            aspect_x: tx.get("aspect_x").and_then(|x| x.as_f64()).unwrap_or(def.aspect_x),
+            aspect_y: tx.get("aspect_y").and_then(|x| x.as_f64()).unwrap_or(def.aspect_y),
+            back_bulge_cm: tx.get("back_bulge_cm").and_then(|x| x.as_f64()).unwrap_or(def.back_bulge_cm),
+            front_bulge_cm: tx.get("front_bulge_cm").and_then(|x| x.as_f64()).unwrap_or(def.front_bulge_cm),
+            blade_lift_cm: tx.get("blade_lift_cm").and_then(|x| x.as_f64()).unwrap_or(def.blade_lift_cm),
+            root_bias_cm: tx.get("root_bias_cm").and_then(|x| x.as_f64()).unwrap_or(def.root_bias_cm),
+            oral_area_beta: tx.get("oral_area_beta").and_then(|x| x.as_f64()).unwrap_or(def.oral_area_beta),
+            pharynx_area_beta: tx.get("pharynx_area_beta").and_then(|x| x.as_f64()).unwrap_or(def.pharynx_area_beta),
+            sublingual_vol_cm3: tx.get("sublingual_vol_cm3").and_then(|x| x.as_f64()).unwrap_or(def.sublingual_vol_cm3),
+            sublingual_neck_area_cm2: tx.get("sublingual_neck_area_cm2").and_then(|x| x.as_f64()).unwrap_or(def.sublingual_neck_area_cm2),
+        }
+        .clamped();
+        println!(
+            "custom tongue_ext: aspect=({}x, {}y) bulge=(back={}cm, front={}cm) blade={}cm root={}cm beta=(or={}, ph={}) subl=({}cm3, {}cm2)",
+            fixed(cfg.aspect_x, 2),
+            fixed(cfg.aspect_y, 2),
+            fixed(cfg.back_bulge_cm, 2),
+            fixed(cfg.front_bulge_cm, 2),
+            fixed(cfg.blade_lift_cm, 2),
+            fixed(cfg.root_bias_cm, 2),
+            fixed(cfg.oral_area_beta, 2),
+            fixed(cfg.pharynx_area_beta, 2),
+            fixed(cfg.sublingual_vol_cm3, 2),
+            fixed(cfg.sublingual_neck_area_cm2, 2),
+        );
+        cfg
+    });
     let mut v = HumanVoice::new_with_config(
         FS,
         b,
         oversample,
-        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext },
+        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext, tongue_ext },
     );
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];

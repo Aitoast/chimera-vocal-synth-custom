@@ -15,7 +15,7 @@
 //! tract's own buffers, so a voice computing a frame per control step allocates nothing once warm.
 
 use super::geom::{Polyline, Vec2, add, arc, bezier2, bezier3, catmull_rom, dist, lerp_v, norm, polar, ray_crossings, ray_polyline, rotate_about, scale, sub, tangent_angle, v};
-use crate::math::{PI, atan2, clamp, cos, hypot, js_max, js_min, lerp, pow, sin, smoothstep, sqrt};
+use crate::math::{PI, atan2, clamp, cos, exp, hypot, js_max, js_min, lerp, pow, sin, smoothstep, sqrt};
 use serde::{Deserialize, Serialize};
 
 /// Articulator state (template coordinates, cm, unless noted).
@@ -655,6 +655,13 @@ pub struct HumanVocalTract {
     pub epilarynx_area_scale: f64,
     /// oral cavity x compression factor (default 0.86; 0.86 * oral_len_scale)
     oral_x_scale: f64,
+    /// Round 12: deformable muscular-hydrostat tongue body & root parameters (defaults preserve bit-exact circle)
+    pub tongue_aspect_x: f64,
+    pub tongue_aspect_y: f64,
+    pub tongue_back_bulge: f64,
+    pub tongue_front_bulge: f64,
+    pub tongue_blade_lift: f64,
+    pub tongue_root_bias: f64,
 }
 
 impl HumanVocalTract {
@@ -701,6 +708,12 @@ impl HumanVocalTract {
             epilarynx_len_scale: 1.0,
             epilarynx_area_scale: 1.0,
             oral_x_scale,
+            tongue_aspect_x: 1.0,
+            tongue_aspect_y: 1.0,
+            tongue_back_bulge: 0.0,
+            tongue_front_bulge: 0.0,
+            tongue_blade_lift: 0.0,
+            tongue_root_bias: 0.0,
         };
         let p = |x: f64, y: f64| t.p(x, y);
         // posterior pharyngeal wall, bottom → top (curving forward into nasopharynx roof)
@@ -873,44 +886,103 @@ impl HumanVocalTract {
         let r = self.body.tongue_radius * k;
         let b = this.p(a.tb_x, a.tb_y);
         let b0 = this.p(NEUTRAL.tb_x, NEUTRAL.tb_y);
-        let vallecula = add(this.p(0.75, 3.3), v(0.45 * (b.x - b0.x) + a.root * k, 0.3 * (b.y - b0.y) + 0.55 * lar));
+        let deform_tongue = self.tongue_aspect_x != 1.0
+            || self.tongue_aspect_y != 1.0
+            || self.tongue_back_bulge != 0.0
+            || self.tongue_front_bulge != 0.0
+            || self.tongue_blade_lift != 0.0
+            || self.tongue_root_bias != 0.0;
+        let root_eff = if deform_tongue { a.root + self.tongue_root_bias } else { a.root };
+        let vallecula = add(this.p(0.75, 3.3), v(0.45 * (b.x - b0.x) + root_eff * k, 0.3 * (b.y - b0.y) + 0.55 * lar));
         let epi_len_scale = self.epilarynx_len_scale;
         let epi_base_y = if epi_len_scale == 1.0 { 2.4 } else { 2.4 * epi_len_scale };
         let epi_base = add(this.p(0.3, epi_base_y), v(0.0, lar));
         let epi_tip = add(this.p(0.0, 4.5), v(0.35 * (vallecula.x - 0.75 * k), lar * 0.8 + 0.15 * (b.y - b0.y)));
         let th_b = 200.0 * DEG;
-        let p_b = polar(b, r, th_b);
-        let tan_b = v(sin(th_b), -cos(th_b));
-        let h_r = dist(vallecula, p_b) / 3.0;
-        bezier3(vallecula, add(vallecula, v(0.08 * k, h_r)), sub(p_b, scale(tan_b, h_r)), p_b, 9, &mut sc.root);
         let mut tip = this.p(a.tt_x, a.tt_y);
-        // keep tip outside the body circle
-        let d_t = dist(tip, b);
-        if d_t < r * 1.05 {
-            tip = add(b, scale(norm(sub(tip, b)), r * 1.05));
-        }
-        let mut th_f = match tangent_angle(b, r, tip, true) {
-            Some(x) => x,
-            None => atan2(tip.y - b.y, tip.x - b.x),
-        };
-        // arc runs from thB (200°) decreasing to thF
-        while th_f > th_b {
-            th_f -= 2.0 * PI;
-        }
-        while th_f < th_b - 2.0 * PI {
-            th_f += 2.0 * PI;
-        }
-        // a fixed number of points: a count that changed with the angle re-spaced every vertex at once
-        arc(b, r, th_b, th_f, ARC_POINTS, &mut sc.arc_pts);
-        let p_f = sc.arc_pts[sc.arc_pts.len() - 1];
-        let tan_f = v(sin(th_f), -cos(th_f)); // direction of decreasing angle
-        // blade: quadratic from the tangent point to the tip; curl lifts the tip and turns it back
-        let bl = dist(p_f, tip);
         let curl = clamp(a.tt_curl, 0.0, 1.0);
-        let ctrl = add(add(p_f, scale(tan_f, bl * 0.5)), v(0.0, (0.18 + 0.5 * curl) * k));
-        // dorsum depression (clicks): hollow the tongue between the back (velar) contact at the top
-        // of the body and the tip, leaving both contacts in place, so a sealed pocket expands
-        bezier2(p_f, ctrl, tip, 7, &mut sc.blade);
+        if deform_tongue {
+            let ax = self.tongue_aspect_x;
+            let ay = self.tongue_aspect_y;
+            let bb = self.tongue_back_bulge;
+            let fb = self.tongue_front_bulge;
+            let rx_guard = js_max(0.45 * r, r * ax + js_max(0.0, fb) * k);
+            let ry_guard = js_max(0.45 * r, r * ay + js_max(0.0, fb) * k);
+            let dx_e = (tip.x - b.x) / rx_guard;
+            let dy_e = (tip.y - b.y) / ry_guard;
+            let norm_e = hypot(dx_e, dy_e);
+            if norm_e < 1.05 {
+                let s = if norm_e > 1e-6 { 1.05 / norm_e } else { 1.05 };
+                tip = v(b.x + (tip.x - b.x) * s, b.y + (tip.y - b.y) * s);
+            }
+            let tip_n = v((tip.x - b.x) / rx_guard, (tip.y - b.y) / ry_guard);
+            let mut th_f = match tangent_angle(v(0.0, 0.0), 1.0, tip_n, true) {
+                Some(x) => x,
+                None => atan2(tip_n.y, tip_n.x),
+            };
+            while th_f > th_b {
+                th_f -= 2.0 * PI;
+            }
+            while th_f < th_b - 2.0 * PI {
+                th_f += 2.0 * PI;
+            }
+            let tongue_pt = |th: f64| -> Vec2 {
+                let db = (th - 145.0 * DEG) / (35.0 * DEG);
+                let df = (th - 82.0 * DEG) / (32.0 * DEG);
+                let w_back = exp(-0.5 * db * db);
+                let w_front = exp(-0.5 * df * df);
+                let dr = (bb * w_back + fb * w_front) * k;
+                let rx = js_max(0.45 * r, r * ax + dr);
+                let ry = js_max(0.45 * r, r * ay + dr);
+                v(b.x + rx * cos(th), b.y + ry * sin(th))
+            };
+            sc.arc_pts.clear();
+            for i in 0..=ARC_POINTS {
+                let th = th_b + (th_f - th_b) * (i as f64 / ARC_POINTS as f64);
+                sc.arc_pts.push(tongue_pt(th));
+            }
+            let n_arc = sc.arc_pts.len();
+            let p_b = sc.arc_pts[0];
+            let tan_b = norm(sub(sc.arc_pts[1], sc.arc_pts[0]));
+            let h_r = dist(vallecula, p_b) / 3.0;
+            bezier3(vallecula, add(vallecula, v(0.08 * k, h_r)), sub(p_b, scale(tan_b, h_r)), p_b, 9, &mut sc.root);
+            let p_f = sc.arc_pts[n_arc - 1];
+            let tan_f = norm(sub(p_f, sc.arc_pts[n_arc - 2]));
+            let bl = dist(p_f, tip);
+            let ctrl = add(add(p_f, scale(tan_f, bl * 0.5)), v(0.0, (0.18 + 0.5 * curl + self.tongue_blade_lift) * k));
+            bezier2(p_f, ctrl, tip, 7, &mut sc.blade);
+        } else {
+            let p_b = polar(b, r, th_b);
+            let tan_b = v(sin(th_b), -cos(th_b));
+            let h_r = dist(vallecula, p_b) / 3.0;
+            bezier3(vallecula, add(vallecula, v(0.08 * k, h_r)), sub(p_b, scale(tan_b, h_r)), p_b, 9, &mut sc.root);
+            // keep tip outside the body circle
+            let d_t = dist(tip, b);
+            if d_t < r * 1.05 {
+                tip = add(b, scale(norm(sub(tip, b)), r * 1.05));
+            }
+            let mut th_f = match tangent_angle(b, r, tip, true) {
+                Some(x) => x,
+                None => atan2(tip.y - b.y, tip.x - b.x),
+            };
+            // arc runs from thB (200°) decreasing to thF
+            while th_f > th_b {
+                th_f -= 2.0 * PI;
+            }
+            while th_f < th_b - 2.0 * PI {
+                th_f += 2.0 * PI;
+            }
+            // a fixed number of points: a count that changed with the angle re-spaced every vertex at once
+            arc(b, r, th_b, th_f, ARC_POINTS, &mut sc.arc_pts);
+            let p_f = sc.arc_pts[sc.arc_pts.len() - 1];
+            let tan_f = v(sin(th_f), -cos(th_f)); // direction of decreasing angle
+            // blade: quadratic from the tangent point to the tip; curl lifts the tip and turns it back
+            let bl = dist(p_f, tip);
+            let ctrl = add(add(p_f, scale(tan_f, bl * 0.5)), v(0.0, (0.18 + 0.5 * curl) * k));
+            // dorsum depression (clicks): hollow the tongue between the back (velar) contact at the top
+            // of the body and the tip, leaving both contacts in place, so a sealed pocket expands
+            bezier2(p_f, ctrl, tip, 7, &mut sc.blade);
+        }
         if a.dorsum > 0.0 {
             let (x0, x1) = (b.x, tip.x);
             let dip = |p: Vec2| -> Vec2 {

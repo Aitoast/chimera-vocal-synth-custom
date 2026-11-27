@@ -319,6 +319,7 @@ fn register_ext_with_all_8_extensions_holds_across_rates_extremes_and_block_size
             frontal_vol_cm3: 4.0,
             frontal_neck_area_cm2: 0.11,
         }),
+        ..Default::default()
     };
     let gext = GlottisExtConfig {
         opening_power: 1.2,
