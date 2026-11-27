@@ -476,6 +476,87 @@ impl TongueExtConfig {
     }
 }
 
+/// Frequency-dependent boundary-layer viscous-thermal damping (Foster-1 passive RL network),
+/// speaker epilarynx horn/flare geometry, and Ishizaka-Flanagan / Pelorson glottal channel
+/// aerodynamics (Flanagan 1972; Pelorson et al. 1994; Takemoto et al. 2006; Birkholz 2013; Round 16).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AeroLossConfig {
+    /// High-frequency boundary-layer viscous-thermal damping gain multiplier (0.0..4.0, default 0.0 = legacy bit-exact).
+    /// Implements passive Foster-1 parallel RL high-shelf resistance R_hf(s) = (hf_visc_gain * R_dc) * s / (s + omega_hf).
+    #[serde(alias = "hf_visc_gain")]
+    pub hf_visc_gain: f64,
+    /// Corner frequency of the Foster-1 high-frequency viscous-thermal branch (Hz, 800.0..5500.0, default 2200.0).
+    #[serde(alias = "hf_visc_hz")]
+    pub hf_visc_hz: f64,
+    /// Epilarynx supraglottic inlet area multiplier for u < 0.3 (0.45..2.00, default 1.0 = legacy 1.3).
+    #[serde(alias = "epi_inlet_scale")]
+    pub epi_inlet_scale: f64,
+    /// Upper epilarynx linear flare (+) / convergence (−) taper over u in [0.5, 1.0] (-0.60..0.80, default 0.0).
+    #[serde(alias = "epi_taper")]
+    pub epi_taper: f64,
+    /// Epilarynx-to-pharynx transition flare fraction of epilarynx length (0.05..0.45, default 0.10 = legacy).
+    #[serde(alias = "epi_flare_frac")]
+    pub epi_flare_frac: f64,
+    /// Vertical glottal duct thickness multiplier (0.35..2.50, default 1.0 = 0.3·k cm).
+    /// Controls glottal inertance L_g = rho * d_g / A_g and natural aerodynamic pulse skewing.
+    #[serde(alias = "glottis_thickness_scale")]
+    pub glottis_thickness_scale: f64,
+    /// Glottal entrance vena-contracta kinetic loss coefficient k_entrance (0.08..1.20, default 0.37).
+    #[serde(alias = "glottis_kin")]
+    pub glottis_kin: f64,
+    /// Glottal exit jet pressure-recovery kinetic loss coefficient k_exit (0.40..1.50, default 1.00).
+    #[serde(alias = "glottis_kex")]
+    pub glottis_kex: f64,
+    /// Glottal viscous slit length multiplier (0.45..2.00, default 1.0 = 1.4·k cm).
+    #[serde(alias = "glottis_slit_scale")]
+    pub glottis_slit_scale: f64,
+}
+
+impl Default for AeroLossConfig {
+    fn default() -> Self {
+        AeroLossConfig {
+            hf_visc_gain: 0.0,
+            hf_visc_hz: 2200.0,
+            epi_inlet_scale: 1.0,
+            epi_taper: 0.0,
+            epi_flare_frac: 0.10,
+            glottis_thickness_scale: 1.0,
+            glottis_kin: 0.37,
+            glottis_kex: 1.00,
+            glottis_slit_scale: 1.0,
+        }
+    }
+}
+
+impl AeroLossConfig {
+    pub fn clamped(self) -> Self {
+        AeroLossConfig {
+            hf_visc_gain: clamp(self.hf_visc_gain, 0.0, 4.0),
+            hf_visc_hz: clamp(self.hf_visc_hz, 800.0, 5500.0),
+            epi_inlet_scale: clamp(self.epi_inlet_scale, 0.45, 2.00),
+            epi_taper: clamp(self.epi_taper, -0.60, 0.80),
+            epi_flare_frac: clamp(self.epi_flare_frac, 0.05, 0.45),
+            glottis_thickness_scale: clamp(self.glottis_thickness_scale, 0.35, 2.50),
+            glottis_kin: clamp(self.glottis_kin, 0.08, 1.20),
+            glottis_kex: clamp(self.glottis_kex, 0.40, 1.50),
+            glottis_slit_scale: clamp(self.glottis_slit_scale, 0.45, 2.00),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.hf_visc_gain > 0.0
+            || self.epi_inlet_scale != 1.0
+            || self.epi_taper != 0.0
+            || self.epi_flare_frac != 0.10
+            || self.glottis_thickness_scale != 1.0
+            || self.glottis_kin != 0.37
+            || self.glottis_kex != 1.00
+            || self.glottis_slit_scale != 1.0
+    }
+}
+
 /// Bundle of optional speaker-specific physical airway extensions.
 /// All `None` preserves the baseline engine bit-for-bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -487,6 +568,7 @@ pub struct AirwayExtensions {
     pub radiation_ext: Option<RadiationExtConfig>,
     pub nasal_ext: Option<NasalExtConfig>,
     pub tongue_ext: Option<TongueExtConfig>,
+    pub aero_loss: Option<AeroLossConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -528,6 +610,8 @@ pub struct HumanAirway {
     pub sublingual: Option<usize>,
     /// Active deformable hydrostat tongue & 3D area-law configuration, if any.
     pub tongue_ext: Option<TongueExtConfig>,
+    /// Active Foster-1 HF viscous damping, epilarynx flare & glottal aerodynamics config, if any.
+    pub aero_loss: Option<AeroLossConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -618,7 +702,7 @@ impl HumanAirway {
         Self::new_with_config(
             fs,
             body,
-            AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext: None, radiation_ext: None, nasal_ext: None, tongue_ext: None },
+            AirwayExtensions { piriform, larynx_ext, oral_anatomy, ..Default::default() },
         )
     }
 
@@ -632,6 +716,7 @@ impl HumanAirway {
         let radiation_ext = ext.radiation_ext.map(RadiationExtConfig::clamped);
         let nasal_ext = ext.nasal_ext.map(NasalExtConfig::clamped);
         let tongue_ext = ext.tongue_ext.map(TongueExtConfig::clamped);
+        let aero_loss = ext.aero_loss.map(AeroLossConfig::clamped);
         let mut tract = if let Some(oa) = oral_anatomy {
             HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
         } else {
@@ -640,6 +725,11 @@ impl HumanAirway {
         if let Some(lex) = larynx_ext {
             tract.epilarynx_len_scale = lex.epilarynx_len_scale;
             tract.epilarynx_area_scale = lex.epilarynx_area_scale;
+        }
+        if let Some(al) = aero_loss {
+            tract.epi_inlet_scale = al.epi_inlet_scale;
+            tract.epi_taper = al.epi_taper;
+            tract.epi_flare_frac = al.epi_flare_frac;
         }
         if let Some(tx) = tongue_ext {
             tract.tongue_aspect_x = tx.aspect_x;
@@ -665,6 +755,12 @@ impl HumanAirway {
             if wx.viscous_omega_hz != 700.0 {
                 net.viscous_omega = 2.0 * PI * wx.viscous_omega_hz;
             }
+        }
+        if let Some(al) = aero_loss
+            && al.hf_visc_gain > 0.0
+        {
+            net.hf_visc_gain = al.hf_visc_gain;
+            net.hf_visc_hz = al.hf_visc_hz;
         }
         let dx_min = (C_SOUND / fs) / 0.93;
         let dx_stable = (C_SOUND / fs) / 0.97;
@@ -780,7 +876,19 @@ impl HumanAirway {
         let lung_port = net.add_port(lungs, trachea.first_node(), PortSpec::new(tr_a, 1.0).kinetic(0.0, 0.0).resistance(r_ac));
         let lung_port_excess = r_ac - LOWER_AIRWAY_R * (CM_H2O / 1000.0) / (k * k * k);
         let lung_port_coef = 1.0 - exp((-lung_port_excess * k / LOWER_AIRWAY_L) / fs);
-        let glottis_port = net.add_port(trachea.last_node(), pharynx.first_node(), PortSpec::new(0.0, 0.3 * k).kinetic(0.37, 1.0).slit(1.4 * k));
+        let glottis_spec = if let Some(al) = aero_loss
+            && (al.glottis_thickness_scale != 1.0
+                || al.glottis_kin != 0.37
+                || al.glottis_kex != 1.0
+                || al.glottis_slit_scale != 1.0)
+        {
+            PortSpec::new(0.0, 0.3 * k * al.glottis_thickness_scale)
+                .kinetic(al.glottis_kin, al.glottis_kex)
+                .slit(1.4 * k * al.glottis_slit_scale)
+        } else {
+            PortSpec::new(0.0, 0.3 * k).kinetic(0.37, 1.0).slit(1.4 * k)
+        };
+        let glottis_port = net.add_port(trachea.last_node(), pharynx.first_node(), glottis_spec);
         net.connect(pharynx.last_node(), oral.first_node());
         let velum_port = net.add_port(pharynx.last_node(), nasal.first_node(), PortSpec::new(0.0, 1.0 * k).kinetic(0.3, 0.8));
         if let (Some(cfg), Some(fr)) = (piriform, fossa_right) {
@@ -989,6 +1097,7 @@ impl HumanAirway {
             nasal_ext,
             sublingual,
             tongue_ext,
+            aero_loss,
             lungs,
             lung_port,
             lung_port_excess,

@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
-use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, WallExtConfig};
+use chimera::voice::human_airway::{AeroLossConfig, AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, WallExtConfig};
 use chimera::voice::human_voice::{ArticCalConfig, ExpressionConfig, GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -804,11 +804,31 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         );
         cfg
     });
+    let aero_loss = if let Some(al_val) = j.get("aero_loss").filter(|v| v.is_object()) {
+        let cfg: AeroLossConfig = serde_json::from_value(al_val.clone())
+            .map_err(|e| format!("aero_loss: {e}"))?;
+        let cfg = cfg.clamped();
+        println!(
+            "custom aero_loss: hf_visc=({}x @ {}Hz) epi=(inlet={}x, taper={}, flare={}) glot=(thick={}x, kin={}, kex={}, slit={}x)",
+            fixed(cfg.hf_visc_gain, 2),
+            fixed(cfg.hf_visc_hz, 0),
+            fixed(cfg.epi_inlet_scale, 2),
+            fixed(cfg.epi_taper, 2),
+            fixed(cfg.epi_flare_frac, 2),
+            fixed(cfg.glottis_thickness_scale, 2),
+            fixed(cfg.glottis_kin, 2),
+            fixed(cfg.glottis_kex, 2),
+            fixed(cfg.glottis_slit_scale, 2),
+        );
+        Some(cfg)
+    } else {
+        None
+    };
     let mut v = HumanVoice::new_with_config(
         FS,
         b,
         oversample,
-        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext, tongue_ext },
+        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext, tongue_ext, aero_loss },
     );
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];

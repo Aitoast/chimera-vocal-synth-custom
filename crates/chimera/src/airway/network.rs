@@ -160,6 +160,10 @@ pub struct LinearElements {
     pub rad_area: Vec<f64>,
     pub rad_lr_scale: Vec<f64>,
     pub rad_rr_scale: Vec<f64>,
+    /// Round 16: Foster-1 high-frequency viscous-thermal branch parameters (0.0 = off)
+    pub is_series: Vec<bool>,
+    pub hf_visc_gain: f64,
+    pub hf_visc_hz: f64,
 }
 
 /// Below this a state is nothing (the network's own silence is 1e-9): see `flush_tiny`.
@@ -310,6 +314,8 @@ pub struct AirwayNetwork {
     pub u: Vec<f64>,
     mom: Vec<f64>,
     l_prev: Vec<f64>,
+    /// Round 16: Foster-1 parallel RL high-frequency viscous-thermal branch low-passed flow state
+    visc_u_lp: Vec<f64>,
     /// extra series pressure sources (noise, driven sources), cleared each sample
     pub psrc: Vec<f64>,
     /// port branch area (cm²), current
@@ -365,6 +371,10 @@ pub struct AirwayNetwork {
     pub viscous_scale: f64,
     /// reference angular frequency for frequency-independent viscous loss
     pub viscous_omega: f64,
+    /// Round 16: passive Foster-1 high-frequency viscous-thermal gain (0.0 = legacy bit-exact)
+    pub hf_visc_gain: f64,
+    /// Round 16: corner frequency (Hz) of the Foster-1 high-frequency viscous-thermal shelf
+    pub hf_visc_hz: f64,
     /// scale on turbulence noise gain
     pub noise_scale: f64,
     /// per-sample pitch-synchronous modulation multiplier for phase-modulated glottal jet noise (default 1.0)
@@ -438,6 +448,7 @@ impl AirwayNetwork {
             u: Vec::new(),
             mom: Vec::new(),
             l_prev: Vec::new(),
+            visc_u_lp: Vec::new(),
             psrc: Vec::new(),
             port_area: Vec::new(),
             port_area_target: Vec::new(),
@@ -479,6 +490,8 @@ impl AirwayNetwork {
             min_node_area: 0.02,
             viscous_scale: 1.0,
             viscous_omega: 2.0 * PI * 700.0,
+            hf_visc_gain: 0.0,
+            hf_visc_hz: 2200.0,
             noise_scale: 1.0,
             glottis_noise_mod: 1.0,
             out: 0.0,
@@ -615,6 +628,7 @@ impl AirwayNetwork {
         self.u = zf(b);
         self.mom = zf(b);
         self.l_prev = zf(b);
+        self.visc_u_lp = zf(b);
         let mut degree = vec![0usize; n];
         for j in 0..b {
             degree[self.b_a[j]] += 1;
@@ -840,7 +854,7 @@ impl AirwayNetwork {
     /// How many of the states `flush_tiny` looks after are denormal (for tests: none should be).
     pub fn denormal_states(&self) -> usize {
         let per_node = [&self.p, &self.wall_v, &self.wall_y, &self.vol_src1, &self.vol_src2];
-        let per_branch = [&self.u, &self.mom, &self.rad_ul, &self.rad_u];
+        let per_branch = [&self.u, &self.mom, &self.visc_u_lp, &self.rad_ul, &self.rad_u];
         let arrays = per_node.iter().chain(per_branch.iter()).map(|a| a.iter().filter(|x| is_denormal(**x)).count()).sum::<usize>();
         let noise = self.noise.iter().map(|s| [s.hp, s.lp1, s.lp2, s.level].iter().filter(|x| is_denormal(**x)).count()).sum::<usize>();
         let extra_rad = if self.rad_split_enabled {
@@ -875,6 +889,7 @@ impl AirwayNetwork {
         for j in 0..self.n_branches {
             tiny(&mut self.u[j]);
             tiny(&mut self.mom[j]);
+            tiny(&mut self.visc_u_lp[j]);
         }
         for r in 0..self.rad_ul.len() {
             tiny(&mut self.rad_ul[r]);
@@ -934,6 +949,7 @@ impl AirwayNetwork {
         }
         self.u.fill(0.0);
         self.mom.fill(0.0);
+        self.visc_u_lp.fill(0.0);
         self.rad_ul.fill(0.0);
         if self.rad_split_enabled {
             self.rad_lips_prev = 0.0;
@@ -1050,6 +1066,10 @@ impl AirwayNetwork {
 
         // 3) branches
         let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
+        let hf_on = self.hf_visc_gain > 0.0;
+        let hf_omega_t = if hf_on { 2.0 * PI * self.hf_visc_hz * t } else { 0.0 };
+        let hf_alpha = if hf_on { 1.0 / (1.0 + hf_omega_t) } else { 0.0 };
+        let hf_gain = self.hf_visc_gain;
         let closed = self.closed_area;
         let half_rho = 0.5 * RHO;
         let enable_energy_safe = self.energy_safe;
@@ -1068,7 +1088,7 @@ impl AirwayNetwork {
             let flow_sum = &mut self.flow_sum[..n];
             let inv_lsum = &mut self.inv_lsum[..n];
             let (b_a, b_b, b_kind) = (&self.b_a[..nb], &self.b_b[..nb], &self.b_kind[..nb]);
-            let (u_arr, mom, l_prev, psrc) = (&mut self.u[..nb], &mut self.mom[..nb], &mut self.l_prev[..nb], &self.psrc[..nb]);
+            let (u_arr, mom, l_prev, visc_u_lp, psrc) = (&mut self.u[..nb], &mut self.mom[..nb], &mut self.l_prev[..nb], &mut self.visc_u_lp[..nb], &self.psrc[..nb]);
             let branch_area = &mut self.branch_area[..nb];
             let port_area = &mut self.port_area[..nb];
             let (port_area_step, port_len, port_half, port_slit, port_extra_r, port_kin, port_kex) = (&self.port_area_step[..nb], &self.port_len[..nb], &self.port_half[..nb], &self.port_slit[..nb], &self.port_extra_r[..nb], &self.port_kin[..nb], &self.port_kex[..nb]);
@@ -1080,7 +1100,8 @@ impl AirwayNetwork {
                 let mut kf: f64;
                 let mut kb: f64;
                 let a_eff: f64;
-                if b_kind[j] == KIND_SERIES {
+                let is_series = b_kind[j] == KIND_SERIES;
+                if is_series {
                     let aa = area[a];
                     let ab = area[b];
                     let ma = amin[a];
@@ -1089,6 +1110,9 @@ impl AirwayNetwork {
                     if (if aa < ab { aa } else { ab }) < closed || a_eff < closed {
                         u_arr[j] = 0.0;
                         mom[j] = 0.0;
+                        if hf_on {
+                            visc_u_lp[j] = 0.0;
+                        }
                         branch_area[j] = a_eff;
                         continue;
                     }
@@ -1156,8 +1180,12 @@ impl AirwayNetwork {
                 }
                 let lp = l_prev[j];
                 let m0 = if enable_energy_safe && l < lp { l * u_arr[j] } else { mom[j] };
-                let c = p[a] - p[b] + psrc[j] + m0 * inv_t;
-                let bq = l * inv_t + r;
+                let (c, bq) = if hf_on && is_series {
+                    let r_hf_eff = hf_alpha * hf_gain * r;
+                    (p[a] - p[b] + psrc[j] + m0 * inv_t + r_hf_eff * visc_u_lp[j], l * inv_t + (r + r_hf_eff))
+                } else {
+                    (p[a] - p[b] + psrc[j] + m0 * inv_t, l * inv_t + r)
+                };
                 let u = if c >= 0.0 {
                     if kf > 0.0 { (2.0 * c) / (bq + sqrt(bq * bq + 4.0 * kf * c)) } else { c / bq }
                 } else if kb > 0.0 {
@@ -1165,6 +1193,9 @@ impl AirwayNetwork {
                 } else {
                     c / bq
                 };
+                if hf_on && is_series {
+                    visc_u_lp[j] += (1.0 - hf_alpha) * (u - visc_u_lp[j]);
+                }
                 u_arr[j] = u;
                 mom[j] = l * u;
                 l_prev[j] = l;
@@ -1427,6 +1458,9 @@ impl AirwayNetwork {
             rad_area: self.rad_nodes.iter().map(|&k| js_max(a_t[k], 1e-4)).collect(),
             rad_lr_scale: self.rad_lr_scale.clone(),
             rad_rr_scale: self.rad_rr_scale.clone(),
+            is_series: self.b_kind.iter().map(|&k| k == KIND_SERIES).collect(),
+            hf_visc_gain: self.hf_visc_gain,
+            hf_visc_hz: self.hf_visc_hz,
         }
     }
 
@@ -1441,6 +1475,7 @@ impl AirwayNetwork {
         self.u.fill(0.0);
         self.mom.fill(0.0);
         self.l_prev.fill(0.0);
+        self.visc_u_lp.fill(0.0);
         self.wall_y.fill(0.0);
         self.wall_v.fill(0.0);
         self.rad_ul.fill(0.0);

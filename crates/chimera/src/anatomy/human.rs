@@ -653,6 +653,10 @@ pub struct HumanVocalTract {
     pub epilarynx_len_scale: f64,
     /// speaker-specific epilarynx cross-sectional area multiplier (default 1.0, range 0.40..1.60)
     pub epilarynx_area_scale: f64,
+    /// Round 16: epilarynx supraglottic inlet area scale, upper flare/convergence taper, & pharynx flare fraction
+    pub epi_inlet_scale: f64,
+    pub epi_taper: f64,
+    pub epi_flare_frac: f64,
     /// oral cavity x compression factor (default 0.86; 0.86 * oral_len_scale)
     oral_x_scale: f64,
     /// Round 12: deformable muscular-hydrostat tongue body & root parameters (defaults preserve bit-exact circle)
@@ -707,6 +711,9 @@ impl HumanVocalTract {
             area_law,
             epilarynx_len_scale: 1.0,
             epilarynx_area_scale: 1.0,
+            epi_inlet_scale: 1.0,
+            epi_taper: 0.0,
+            epi_flare_frac: 0.10,
             oral_x_scale,
             tongue_aspect_x: 1.0,
             tongue_aspect_y: 1.0,
@@ -1407,7 +1414,24 @@ impl HumanVocalTract {
         // singer's formant (Sundberg 1974; Titze & Story 1997). Narrowing only the outlet left F4 at
         // 3.45-3.65 kHz; narrowing the ventricle too was worse. The folds themselves keep their own
         // control (ventricular). Below epilarynx 0.45 nothing changes (the outlet is wider than 1.2).
-        let f = |x: f64| if x < 0.3 { 1.3 } else if x < 0.5 { vent } else { js_min(lerp(1.2, top, (x - 0.5) / 0.5), top) };
+        let custom_epi = self.epi_inlet_scale != 1.0 || self.epi_taper != 0.0;
+        let inlet = if custom_epi { 1.3 * self.epi_inlet_scale } else { 1.3 };
+        let epi_taper = self.epi_taper;
+        let f = |x: f64| {
+            if x < 0.3 {
+                inlet
+            } else if x < 0.5 {
+                vent
+            } else {
+                let base_top = js_min(lerp(1.2, top, (x - 0.5) / 0.5), top);
+                if custom_epi {
+                    let taper_mul = js_max(0.25, 1.0 + epi_taper * (2.0 * (x - 0.5) - 0.5));
+                    base_top * taper_mul
+                } else {
+                    base_top
+                }
+            }
+        };
         // the steps between them are short ramps: a section boundary sliding across a step made
         // that section's area jump
         let r = 0.03;
@@ -1430,7 +1454,7 @@ impl HumanVocalTract {
         let epi_len = if self.epilarynx_len_scale == 1.0 { epi_len_base } else { epi_len_base * self.epilarynx_len_scale };
         let g = &f.grid;
         // the epilarynx's last few millimetres flare into the pharynx (no step at its top)
-        let flare = 0.1 * epi_len;
+        let flare = if self.epi_flare_frac == 0.10 { 0.1 * epi_len } else { self.epi_flare_frac * epi_len };
         let area_at = |s: f64| -> f64 {
             if s <= epi_len - flare {
                 return self.epilarynx_area(a, s, epi_len);

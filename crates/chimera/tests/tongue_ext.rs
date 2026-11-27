@@ -318,6 +318,7 @@ fn tongue_ext_with_all_9_extensions_holds_across_rates_extremes_and_block_sizes(
             frontal_neck_area_cm2: 0.11,
         }),
         tongue_ext: None,
+        ..Default::default()
     };
     let gext = GlottisExtConfig {
         opening_power: 1.2,

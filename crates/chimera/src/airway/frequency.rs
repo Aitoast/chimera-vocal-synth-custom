@@ -130,12 +130,21 @@ pub fn transfer_function(el: &LinearElements, inject: usize, freqs: &[f64], cut:
             yi[k] = gi;
         }
         // eliminate leaves → root
+        let hf_on = el.hf_visc_gain > 0.0;
+        let wc = if hf_on { 2.0 * PI * el.hf_visc_hz } else { 1.0 };
+        let hf_den = if hf_on { w * w + wc * wc } else { 1.0 };
+        let hf_re = if hf_on { el.hf_visc_gain * (w * w) / hf_den } else { 0.0 };
+        let hf_im = if hf_on { el.hf_visc_gain * (w * wc) / hf_den } else { 0.0 };
         for q in (1..order.len()).rev() {
             let k = order[q];
             let j = parent_branch[k];
-            // Y_eq = Y / (1 + Z·Y), Z = R + jωL
-            let zr = el.r[j];
-            let zi = w * el.l[j];
+            // Y_eq = Y / (1 + Z·Y), Z = R + jωL (+ Foster-1 Z_hf on series branches when active)
+            let (zr, zi) = if hf_on && el.is_series[j] {
+                let r0 = el.r[j];
+                (r0 + r0 * hf_re, w * el.l[j] + r0 * hf_im)
+            } else {
+                (el.r[j], w * el.l[j])
+            };
             let dr = 1.0 + zr * yr[k] - zi * yi[k];
             let di = zr * yi[k] + zi * yr[k];
             let dd = dr * dr + di * di;
@@ -160,8 +169,12 @@ pub fn transfer_function(el: &LinearElements, inject: usize, freqs: &[f64], cut:
                 let j = parent_branch[k];
                 let ir = pr[m] * er[k] - pi[m] * ei[k];
                 let ii = pr[m] * ei[k] + pi[m] * er[k];
-                let zr = el.r[j];
-                let zi = w * el.l[j];
+                let (zr, zi) = if hf_on && el.is_series[j] {
+                    let r0 = el.r[j];
+                    (r0 + r0 * hf_re, w * el.l[j] + r0 * hf_im)
+                } else {
+                    (el.r[j], w * el.l[j])
+                };
                 pr[k] = pr[m] - (zr * ir - zi * ii);
                 pi[k] = pi[m] - (zr * ii + zi * ir);
             }
