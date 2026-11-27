@@ -157,6 +157,48 @@ pub struct GlottisOverride {
     pub drift: Option<f64>,
 }
 
+/// Expressive singing dynamics: smooth breath attack/release, natural pitch portamento,
+/// and continuous time-varying F0 / subglottal pressure control curves (Round 13).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExpressionConfig {
+    /// Breath gate attack time constant (s, 0.008..0.18, default 0.025 = legacy).
+    #[serde(alias = "breath_attack_s")]
+    pub breath_attack_s: f64,
+    /// Score-driven breath release time constant (s, 0.015..0.28, default 0.020 = legacy).
+    #[serde(alias = "breath_release_s")]
+    pub breath_release_s: f64,
+    /// Score pitch portamento/glide time constant (s, 0.005..0.18, default 0.030 = legacy).
+    #[serde(alias = "pitch_glide_s")]
+    pub pitch_glide_s: f64,
+    /// Short rest bridging threshold in `render notes` (s, 0.0..0.40, default 0.0 = legacy).
+    /// Rests <= legato_gap_s extend the preceding note smoothly on one continuous breath.
+    #[serde(alias = "legato_gap_s")]
+    pub legato_gap_s: f64,
+}
+
+impl Default for ExpressionConfig {
+    fn default() -> Self {
+        ExpressionConfig {
+            breath_attack_s: 0.025,
+            breath_release_s: 0.020,
+            pitch_glide_s: 0.030,
+            legato_gap_s: 0.0,
+        }
+    }
+}
+
+impl ExpressionConfig {
+    pub fn clamped(self) -> Self {
+        ExpressionConfig {
+            breath_attack_s: clamp(self.breath_attack_s, 0.008, 0.18),
+            breath_release_s: clamp(self.breath_release_s, 0.015, 0.28),
+            pitch_glide_s: clamp(self.pitch_glide_s, 0.005, 0.18),
+            legato_gap_s: clamp(self.legato_gap_s, 0.0, 0.40),
+        }
+    }
+}
+
 pub const SCOPE_POINTS: usize = 256;
 const SCOPE_LEN: usize = 4096;
 
@@ -252,6 +294,14 @@ pub struct HumanVoice {
     pub oral_anatomy: Option<OralAnatomyConfig>,
     /// F0-coupled vocal register biomechanics (M1<->M2) & LF return phase Ta (Round 11)
     pub register_ext: Option<RegisterExtConfig>,
+    /// Expressive singing dynamics: breath attack/release, pitch portamento, legato gap (Round 13)
+    pub expression: ExpressionConfig,
+    /// Optional continuous time-varying F0 curve `(t_sec, f0_hz)` sorted by time (zero-alloc render)
+    f0_curve: Vec<(f64, f64)>,
+    f0_cursor: usize,
+    /// Optional continuous subglottal pressure envelope `(t_sec, pressure_scale)` sorted by time
+    pressure_curve: Vec<(f64, f64)>,
+    pressure_cursor: usize,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -362,6 +412,11 @@ impl HumanVoice {
             glottis_ext: GlottisExtConfig::default(),
             oral_anatomy,
             register_ext: None,
+            expression: ExpressionConfig::default(),
+            f0_curve: Vec::new(),
+            f0_cursor: 0,
+            pressure_curve: Vec::new(),
+            pressure_cursor: 0,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -519,6 +574,88 @@ impl HumanVoice {
         let cfg = cfg.clamped();
         self.register_ext = Some(cfg);
         self.glottis.register_ext = Some(cfg);
+    }
+
+    /// Configure expressive singing dynamics (breath attack/release, pitch portamento, legato gap).
+    pub fn set_expression(&mut self, cfg: ExpressionConfig) {
+        self.expression = cfg.clamped();
+    }
+
+    /// Set a continuous time-varying F0 trajectory `(t_sec, f0_hz)`. Values `<= 30 Hz` (e.g. `0.0`)
+    /// are treated as unset and fall back to score/source pitch. Sorted ascending by time off-thread.
+    pub fn set_f0_curve(&mut self, mut pts: Vec<(f64, f64)>) {
+        pts.retain(|&(t, f)| t.is_finite() && f.is_finite());
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.f0_curve = pts;
+        self.f0_cursor = 0;
+    }
+
+    /// Set a continuous time-varying subglottal pressure envelope `(t_sec, pressure_scale)`
+    /// clamped to `0.15..2.0`. Sorted ascending by time off-thread.
+    pub fn set_pressure_curve(&mut self, mut pts: Vec<(f64, f64)>) {
+        pts.retain(|&(t, p)| t.is_finite() && p.is_finite());
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.pressure_curve = pts;
+        self.pressure_cursor = 0;
+    }
+
+    /// O(1) monotonic cursor log-frequency interpolation of `f0_curve` at voice clock `t`.
+    #[inline]
+    fn sample_f0_curve(&mut self, t: f64) -> Option<f64> {
+        let pts = &self.f0_curve;
+        if pts.is_empty() || t < pts[0].0 || t > pts[pts.len() - 1].0 {
+            return None;
+        }
+        if self.f0_cursor > 0 && pts[self.f0_cursor].0 > t {
+            self.f0_cursor = 0;
+        }
+        while self.f0_cursor + 1 < pts.len() && pts[self.f0_cursor + 1].0 <= t {
+            self.f0_cursor += 1;
+        }
+        let (t0, f0) = pts[self.f0_cursor];
+        if self.f0_cursor + 1 >= pts.len() {
+            return if f0 > 30.0 { Some(f0) } else { None };
+        }
+        let (t1, f1) = pts[self.f0_cursor + 1];
+        let dt = t1 - t0;
+        if f0 > 30.0 && f1 > 30.0 && dt > 0.0 && dt <= 0.35 {
+            let u = clamp((t - t0) / dt, 0.0, 1.0);
+            Some(f0 * pow(f1 / f0, u))
+        } else {
+            None
+        }
+    }
+
+    /// O(1) monotonic cursor linear interpolation of `pressure_curve` at voice clock `t`.
+    #[inline]
+    fn sample_pressure_curve(&mut self, t: f64) -> f64 {
+        let pts = &self.pressure_curve;
+        if pts.is_empty() {
+            return 1.0;
+        }
+        if t <= pts[0].0 {
+            return clamp(pts[0].1, 0.15, 2.0);
+        }
+        let last = pts.len() - 1;
+        if t >= pts[last].0 {
+            return clamp(pts[last].1, 0.15, 2.0);
+        }
+        if self.pressure_cursor > 0 && pts[self.pressure_cursor].0 > t {
+            self.pressure_cursor = 0;
+        }
+        while self.pressure_cursor + 1 < pts.len() && pts[self.pressure_cursor + 1].0 <= t {
+            self.pressure_cursor += 1;
+        }
+        let (t0, p0) = pts[self.pressure_cursor];
+        let (t1, p1) = pts[self.pressure_cursor + 1];
+        let dt = t1 - t0;
+        let v = if dt > 1e-9 {
+            let u = clamp((t - t0) / dt, 0.0, 1.0);
+            p0 + (p1 - p0) * u
+        } else {
+            p1
+        };
+        clamp(v, 0.15, 2.0)
     }
 
     #[inline]
@@ -736,9 +873,9 @@ impl HumanVoice {
         // release is for the performer's note-offs
         self.score_breath_hold = if breath_act > 0.0 { 0.15 } else { js_max(0.0, self.score_breath_hold - dt) };
         let tau = if gate_goal > self.gate {
-            0.025
+            self.expression.breath_attack_s
         } else if self.score_breath_hold > 0.0 {
-            0.02
+            self.expression.breath_release_s
         } else {
             0.07
         };
@@ -751,7 +888,7 @@ impl HumanVoice {
         crate::airway::network::tiny(&mut self.dc_y);
         crate::airway::network::tiny(&mut self.lim_env);
         crate::airway::network::tiny(&mut self.lung_flow);
-        let p_eff = if let Some(rcfg) = self.register_ext
+        let mut p_eff = if let Some(rcfg) = self.register_ext
             && rcfg.is_active()
             && rcfg.reg_pressure_scale != 0.0
         {
@@ -761,6 +898,9 @@ impl HumanVoice {
         } else {
             self.source.pressure
         };
+        if !self.pressure_curve.is_empty() {
+            p_eff *= self.sample_pressure_curve(t);
+        }
         self.p_lung = p_eff * CM_H2O * self.gate;
         if self.p_lung == 0.0 {
             crate::airway::network::tiny(&mut self.p_lung_now);
@@ -769,8 +909,13 @@ impl HumanVoice {
         // vocal effort follows the pressure actually applied: a harder breath (a louder sung note)
         // gives wider, sharper-closing pulses, as in real phonation, not just more flow
         self.glottis.params.effort = effort_at(p_eff * self.gate);
-        // pitch glide
-        let g = js_max(0.002, if self.score_f0.is_some() { 0.03 } else { self.source.glide });
+        // pitch glide (with optional continuous f0_curve tracking)
+        let curve_f0 = if !self.f0_curve.is_empty() { self.sample_f0_curve(t) } else { None };
+        if let Some(cf) = curve_f0 {
+            f0_target = cf;
+        }
+        let base_g = js_max(0.002, if self.score_f0.is_some() { self.expression.pitch_glide_s } else { self.source.glide });
+        let g = if curve_f0.is_some() { js_min(base_g, 0.012) } else { base_g };
         self.f0 *= pow(f0_target / self.f0, 1.0 - exp(-dt / g));
         self.glottis.params.f0 = self.f0;
         // smoothed mean flow per tract node (for particle speeds)

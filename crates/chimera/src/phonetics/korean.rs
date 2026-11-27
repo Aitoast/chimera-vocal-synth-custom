@@ -7,7 +7,7 @@
 //! obstruent coda.
 //!
 //! Stops say their own aspiration (Segment::aspirated): aspirated ㅋ ㅌ ㅍ ㅊ are aspirated, and
-//! tense ㄲ ㄸ ㅃ ㅉ are voiceless and unaspirated (the engine has no stiff "fortis" phonation yet).
+//! tense ㄲ ㄸ ㅃ ㅉ ㅆ carry fortis stiff-glottal phonation (Segment::fortis, Cho et al. 2002).
 //! Lax stops aspirate briefly word-initially and aspirated ones long (Segment::vot); lax stops are
 //! voiced between voiced sounds.
 //! ㅈ ㅊ ㅉ are alveolo-palatal [tɕ], and ㅅ ㅆ before [i] or [j] are [ɕ].
@@ -224,17 +224,17 @@ fn join(a: &mut Block, b: &mut Block) {
 const ASPIRATED_VOT: f64 = 0.09;
 const LAX_VOT: f64 = 0.045;
 
-/// An initial → its IPA, whether it aspirates, and for how long (s).
-fn onset_ipa(o: char, voiced_before: bool, front: bool, after_l: bool) -> (&'static str, Option<bool>, Option<f64>) {
+/// An initial → its IPA, whether it aspirates, for how long (s), and whether it is fortis (tense).
+fn onset_ipa(o: char, voiced_before: bool, front: bool, after_l: bool) -> (&'static str, Option<bool>, Option<f64>, Option<bool>) {
     let lax = |voiced: &'static str, voiceless: &'static str| {
         if voiced_before {
-            (voiced, None, None)
+            (voiced, None, None, None)
         } else {
-            (voiceless, Some(true), Some(LAX_VOT))
+            (voiceless, Some(true), Some(LAX_VOT), None)
         }
     };
-    let aspirated = |ipa: &'static str| (ipa, Some(true), Some(ASPIRATED_VOT));
-    let tense = |ipa: &'static str| (ipa, Some(false), None);
+    let aspirated = |ipa: &'static str| (ipa, Some(true), Some(ASPIRATED_VOT), None);
+    let tense = |ipa: &'static str| (ipa, Some(false), None, Some(true));
     match o {
         'ㄱ' => lax("g", "k"),
         'ㅋ' => aspirated("k"),
@@ -248,14 +248,16 @@ fn onset_ipa(o: char, voiced_before: bool, front: bool, after_l: bool) -> (&'sta
         'ㅈ' => lax("dʑ", "tɕ"),
         'ㅊ' => aspirated("tɕ"),
         'ㅉ' => tense("tɕ"),
-        'ㅅ' | 'ㅆ' if front => ("ɕ", None, None),
-        'ㅅ' | 'ㅆ' => ("s", None, None),
-        'ㅎ' if voiced_before => ("ɦ", None, None),
-        'ㅎ' => ("h", None, None),
-        'ㄴ' => ("n", None, None),
-        'ㅁ' => ("m", None, None),
-        'ㄹ' if after_l => ("l", None, None),
-        'ㄹ' => ("ɾ", None, None),
+        'ㅆ' if front => ("ɕ", None, None, Some(true)),
+        'ㅆ' => ("s", None, None, Some(true)),
+        'ㅅ' if front => ("ɕ", None, None, None),
+        'ㅅ' => ("s", None, None, None),
+        'ㅎ' if voiced_before => ("ɦ", None, None, None),
+        'ㅎ' => ("h", None, None, None),
+        'ㄴ' => ("n", None, None, None),
+        'ㅁ' => ("m", None, None, None),
+        'ㄹ' if after_l => ("l", None, None, None),
+        'ㄹ' => ("ɾ", None, None, None),
         _ => unreachable!("not an initial: {o}"),
     }
 }
@@ -291,8 +293,8 @@ pub fn word_syllables(word: &str) -> Vec<Syllable> {
         let mut onset: Vec<Segment> = b
             .onset
             .map(|o| {
-                let (ipa, aspirated, vot) = onset_ipa(o, voiced_before, front, prev_coda == Some('ㄹ'));
-                Segment { aspirated, vot, ..Segment::new(ipa) }
+                let (ipa, aspirated, vot, fortis) = onset_ipa(o, voiced_before, front, prev_coda == Some('ㄹ'));
+                Segment { aspirated, vot, fortis, ..Segment::new(ipa) }
             })
             .into_iter()
             .collect();

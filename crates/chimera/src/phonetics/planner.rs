@@ -271,6 +271,8 @@ struct Seg<'a> {
     breathy: Option<bool>,
     /// a glide off the vowel before it, reached over this long (s): see `Segment::glide`
     glide: Option<f64>,
+    /// Korean fortis (tense/stiff-voice) consonant (see `Segment::fortis`)
+    fortis: Option<bool>,
 }
 
 /// glottal abduction of breathy voice: /ɦ/'s, a gap the folds still vibrate across
@@ -342,10 +344,10 @@ pub fn plan_utterance(input: &[Segment], o: &PlanOptions) -> Plan {
             };
             for (i, p) in parts.iter().enumerate() {
                 let dur = base * shares.get(i).copied().unwrap_or(1.0);
-                segs.push(Seg { ipa: p, dur: Some(dur), stress: s.stress, f0: s.f0, def: None, vowel: None, glide_from: i > 0, aspirated: None, vot: None, nasalized: s.nasalized, palatalized: None, breathy: s.breathy, glide: None });
+                segs.push(Seg { ipa: p, dur: Some(dur), stress: s.stress, f0: s.f0, def: None, vowel: None, glide_from: i > 0, aspirated: None, vot: None, nasalized: s.nasalized, palatalized: None, breathy: s.breathy, glide: None, fortis: None });
             }
         } else {
-            segs.push(Seg { ipa: &s.ipa, dur: Some(durs[si]), stress: s.stress, f0: s.f0, def: None, vowel: None, glide_from: false, aspirated: s.aspirated, vot: s.vot, nasalized: s.nasalized, palatalized: s.palatalized, breathy: s.breathy, glide: s.glide });
+            segs.push(Seg { ipa: &s.ipa, dur: Some(durs[si]), stress: s.stress, f0: s.f0, def: None, vowel: None, glide_from: false, aspirated: s.aspirated, vot: s.vot, nasalized: s.nasalized, palatalized: s.palatalized, breathy: s.breathy, glide: s.glide, fortis: s.fortis });
         }
     }
     for s in segs.iter_mut() {
@@ -506,7 +508,26 @@ pub fn plan_utterance(input: &[Segment], o: &PlanOptions) -> Plan {
         } else if def.glottal == Some(Glottal::Stop) {
             gestures.push(Gesture::new(t0, t1, 0.012, 0.015, 8.0, one(ControlKey::CLOSURE, 1.0)).label("ʔ"));
         } else if def.voicing == Voicing::Voiceless {
-            if def.manner == Manner::Affricate && s.aspirated.is_none() && s.vot.is_none() {
+            if s.fortis == Some(true) && matches!(def.manner, Manner::Stop | Manner::Affricate) {
+                // Korean fortis (tense) stop/affricate (ㄲ, ㄸ, ㅃ, ㅉ; Cho, Jun & Ladefoged 2002;
+                // Kagaya 1974): stiff glottal adduction/closure during the hold with a crisp 12 ms
+                // release right at oral burst so voicing starts immediately with zero aspiration lag,
+                // accompanied by mild supraglottal epilaryngeal/ventricular stiffening into vowel onset.
+                let g = Gesture::new(t0 + 0.12 * dur, t1, 0.015, 0.012, 8.0, one(ControlKey::CLOSURE, 0.55)).label("fortis");
+                voiced_again = t1;
+                gestures.push(g);
+                gestures.push(
+                    Gesture::new(
+                        t0,
+                        t1 + 0.025,
+                        0.02,
+                        0.035,
+                        3.0,
+                        Targets::default().with(ArticKey::Epilarynx, 0.35).with(ArticKey::Ventricular, 0.22),
+                    )
+                    .label("fortis_larynx"),
+                );
+            } else if def.manner == Manner::Affricate && s.aspirated.is_none() && s.vot.is_none() {
                 // apart from the closure on, and together again as the frication ends: in an
                 // affricate the frication is the voice onset time, with no [h] after it, and the
                 // vowel keeps its planned length. A front end that sets `aspirated` or `vot`
@@ -529,6 +550,22 @@ pub fn plan_utterance(input: &[Segment], o: &PlanOptions) -> Plan {
                 let g = Gesture::new(t0 + 0.25 * dur, t1 + past, 0.035, if aspirated { 0.045 } else { 0.02 }, 6.0, one(ControlKey::ABDUCTION, if aspirated { 0.36 } else { 0.22 })).label("aspiration");
                 voiced_again = g.end();
                 gestures.push(g);
+            } else if s.fortis == Some(true) {
+                // Korean fortis fricative (ㅆ): strong turbulent frication airflow during the main
+                // hold followed by crisp glottal stiffening & laryngeal tension right into vowel onset.
+                gestures.push(Gesture::new(t0 - 0.015, t1 - 0.012, 0.025, 0.015, 6.0, one(ControlKey::ABDUCTION, 0.30)).label("voiceless"));
+                gestures.push(Gesture::new(t1 - 0.016, t1 + 0.004, 0.010, 0.012, 7.0, one(ControlKey::CLOSURE, 0.50)).label("fortis"));
+                gestures.push(
+                    Gesture::new(
+                        t0,
+                        t1 + 0.025,
+                        0.02,
+                        0.035,
+                        3.0,
+                        Targets::default().with(ArticKey::Epilarynx, 0.35).with(ArticKey::Ventricular, 0.22),
+                    )
+                    .label("fortis_larynx"),
+                );
             } else {
                 gestures.push(Gesture::new(t0 - 0.015, t1 + 0.005, 0.03, 0.03, 6.0, one(ControlKey::ABDUCTION, 0.3)).label("voiceless"));
             }

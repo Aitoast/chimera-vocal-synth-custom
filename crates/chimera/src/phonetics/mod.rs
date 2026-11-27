@@ -66,6 +66,10 @@ pub struct Segment {
     /// before ğ, "dağ" [daː]); None: as they give. An explicit `dur` wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<f64>,
+    /// Korean fortis (tense/stiff-voice) consonant (ㄲ, ㄸ, ㅃ, ㅉ, ㅆ): stiff glottal closure
+    /// and mild laryngeal tension during hold/onset (Cho, Jun & Ladefoged 2002; Kagaya 1974).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fortis: Option<bool>,
 }
 
 impl Segment {

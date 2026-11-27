@@ -26,6 +26,7 @@ pub mod sources {
 
 pub use sources::glottis::RegisterExtConfig;
 pub use voice::human_airway::TongueExtConfig;
+pub use voice::human_voice::ExpressionConfig;
 
 pub mod control {
     pub mod articulators;

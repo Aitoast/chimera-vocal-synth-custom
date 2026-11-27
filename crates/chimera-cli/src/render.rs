@@ -28,7 +28,7 @@ use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
 use chimera::voice::human_airway::{AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, WallExtConfig};
-use chimera::voice::human_voice::{GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
+use chimera::voice::human_voice::{ExpressionConfig, GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
 
@@ -912,6 +912,52 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
             fixed(cfg.reg_larynx_shift, 2),
         );
     }
+    let mut legato_gap_s = 0.0f64;
+    if let Some(ex) = j.get("expression").and_then(|val| val.as_object()) {
+        let def = ExpressionConfig::default();
+        let cfg = ExpressionConfig {
+            breath_attack_s: ex.get("breath_attack_s").and_then(|x| x.as_f64()).unwrap_or(def.breath_attack_s),
+            breath_release_s: ex.get("breath_release_s").and_then(|x| x.as_f64()).unwrap_or(def.breath_release_s),
+            pitch_glide_s: ex.get("pitch_glide_s").and_then(|x| x.as_f64()).unwrap_or(def.pitch_glide_s),
+            legato_gap_s: ex.get("legato_gap_s").and_then(|x| x.as_f64()).unwrap_or(def.legato_gap_s),
+        }
+        .clamped();
+        legato_gap_s = cfg.legato_gap_s;
+        v.set_expression(cfg);
+        println!(
+            "custom expression: breath=({}s atk, {}s rel) glide={}s legato_gap={}s",
+            fixed(cfg.breath_attack_s, 3),
+            fixed(cfg.breath_release_s, 3),
+            fixed(cfg.pitch_glide_s, 3),
+            fixed(cfg.legato_gap_s, 3),
+        );
+    }
+    if let Some(arr) = j.get("f0_curve").and_then(|val| val.as_array()) {
+        let pts: Vec<(f64, f64)> = arr
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+            })
+            .collect();
+        if !pts.is_empty() {
+            println!("custom f0_curve: {} points", pts.len());
+            v.set_f0_curve(pts);
+        }
+    }
+    if let Some(arr) = j.get("pressure_curve").and_then(|val| val.as_array()) {
+        let pts: Vec<(f64, f64)> = arr
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+            })
+            .collect();
+        if !pts.is_empty() {
+            println!("custom pressure_curve: {} points", pts.len());
+            v.set_pressure_curve(pts);
+        }
+    }
     let (mut t, mut k, mut end) = (t0, 0usize, 0.0f64);
     let mut phrase: Vec<SungNote> = Vec::new();
     let mut start = t;
@@ -932,7 +978,16 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
             phrase.push(SungNote { midi: n[0], beats: n[1], syl: syl[k].clone() });
             k += 1;
         } else {
-            flush(&mut phrase, start, &mut v, &mut end);
+            let gap_s = n[1] * beat;
+            let has_more_notes = k < syl.len();
+            if legato_gap_s > 0.0 && gap_s <= legato_gap_s && !phrase.is_empty() && has_more_notes {
+                if let Some(prev) = phrase.last_mut() {
+                    prev.beats += n[1];
+                    prev.syl.phrase_end = false;
+                }
+            } else {
+                flush(&mut phrase, start, &mut v, &mut end);
+            }
         }
         t += n[1] * beat;
     }
