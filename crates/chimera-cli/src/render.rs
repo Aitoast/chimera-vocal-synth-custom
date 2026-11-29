@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
 use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
-use chimera::voice::human_airway::{AeroLossConfig, AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, WallExtConfig};
+use chimera::voice::human_airway::{AeroLossConfig, AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, TractProfileConfig, WallExtConfig};
 use chimera::voice::human_voice::{ArticCalConfig, ExpressionConfig, GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -824,11 +824,33 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    let tract_profile = if let Some(tp_val) = j.get("tract_profile").filter(|v| v.is_object()) {
+        let cfg: TractProfileConfig = serde_json::from_value(tp_val.clone())
+            .map_err(|e| format!("tract_profile: {e}"))?;
+        let cfg = cfg.clamped();
+        println!(
+            "custom tract_profile: c=({} {} {} {} {} {} {} {}) s=({} {}) lip_area={}x",
+            fixed(cfg.c1, 2),
+            fixed(cfg.c2, 2),
+            fixed(cfg.c3, 2),
+            fixed(cfg.c4, 2),
+            fixed(cfg.c5, 2),
+            fixed(cfg.c6, 2),
+            fixed(cfg.c7, 2),
+            fixed(cfg.c8, 2),
+            fixed(cfg.s1, 2),
+            fixed(cfg.s2, 2),
+            fixed(cfg.lip_area_scale, 2),
+        );
+        Some(cfg)
+    } else {
+        None
+    };
     let mut v = HumanVoice::new_with_config(
         FS,
         b,
         oversample,
-        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext, tongue_ext, aero_loss },
+        AirwayExtensions { piriform, larynx_ext, oral_anatomy, wall_ext, radiation_ext, nasal_ext, tongue_ext, aero_loss, tract_profile },
     );
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
     let src = &j["source"];

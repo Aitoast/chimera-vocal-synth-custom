@@ -666,6 +666,11 @@ pub struct HumanVocalTract {
     pub tongue_front_bulge: f64,
     pub tongue_blade_lift: f64,
     pub tongue_root_bias: f64,
+    /// Round 18: Story (2005) / Schroeder-Mermelstein (1967) 3D spatial log-area profile modes
+    pub tract_profile_cos: [f64; 8],
+    pub tract_profile_sin: [f64; 2],
+    pub tract_profile_lip_scale: f64,
+    pub tract_profile_active: bool,
 }
 
 impl HumanVocalTract {
@@ -721,6 +726,10 @@ impl HumanVocalTract {
             tongue_front_bulge: 0.0,
             tongue_blade_lift: 0.0,
             tongue_root_bias: 0.0,
+            tract_profile_cos: [0.0; 8],
+            tract_profile_sin: [0.0; 2],
+            tract_profile_lip_scale: 1.0,
+            tract_profile_active: false,
         };
         let p = |x: f64, y: f64| t.p(x, y);
         // posterior pharyngeal wall, bottom → top (curving forward into nasopharynx roof)
@@ -1363,6 +1372,38 @@ impl HumanVocalTract {
         f.lip_s = grid[last].s;
         f.pharynx_length = if split_index > 0 { grid[split_index as usize].s } else { grid[n_ph].s };
         f.length = f.lip_s;
+        if self.tract_profile_active {
+            let s0 = grid[0].s;
+            let span = js_max(1e-6, f.lip_s - s0);
+            let c = &self.tract_profile_cos;
+            let sm = &self.tract_profile_sin;
+            let lip_scale = self.tract_profile_lip_scale;
+            for g in grid.iter_mut() {
+                if g.area <= 0.0 {
+                    continue;
+                }
+                let u = clamp((g.s - s0) / span, 0.0, 1.0);
+                let pu = PI * u;
+                let mut log_a = 0.0;
+                for m in 0..8 {
+                    if c[m] != 0.0 {
+                        log_a += c[m] * cos((m as f64 + 1.0) * pu);
+                    }
+                }
+                if sm[0] != 0.0 {
+                    log_a += sm[0] * sin(pu);
+                }
+                if sm[1] != 0.0 {
+                    log_a += sm[1] * sin(2.0 * pu);
+                }
+                let mut mult = exp(clamp(log_a, -0.80, 0.80));
+                if lip_scale != 1.0 && g.region == 3 {
+                    let u_lip = clamp((g.mid.x - teeth_x) / (0.45 * k), 0.0, 1.0);
+                    mult *= lerp(1.0, lip_scale, u_lip);
+                }
+                g.area *= mult;
+            }
+        }
         f.lip_area = grid[last].area;
 
         // ---- drawing parts

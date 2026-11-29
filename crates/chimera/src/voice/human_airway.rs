@@ -557,6 +557,93 @@ impl AeroLossConfig {
     }
 }
 
+/// Speaker-specific 3D vocal-tract anatomical cross-sectional area profile along centerline s
+/// using Story (2005) / Schroeder-Mermelstein (1967) orthogonal spatial log-area basis modes.
+/// Multiplies open vocal-tract area A(s) smoothly by exp(clamp(sum, -0.80, 0.80)) while leaving
+/// zero-area consonant closures (A == 0) strictly sealed (Round 18).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TractProfileConfig {
+    /// Cosine spatial modes c1..c8: cos(m * pi * u) for m = 1..=8 along normalized centerline u in [0, 1].
+    /// Each clamped to [-0.40, 0.40], default 0.0 (legacy bit-exact).
+    #[serde(alias = "c1")]
+    pub c1: f64,
+    #[serde(alias = "c2")]
+    pub c2: f64,
+    #[serde(alias = "c3")]
+    pub c3: f64,
+    #[serde(alias = "c4")]
+    pub c4: f64,
+    #[serde(alias = "c5")]
+    pub c5: f64,
+    #[serde(alias = "c6")]
+    pub c6: f64,
+    #[serde(alias = "c7")]
+    pub c7: f64,
+    #[serde(alias = "c8")]
+    pub c8: f64,
+    /// Sine spatial modes s1, s2: sin(m * pi * u) for m = 1, 2 (mid-tract bulge/pinch, [-0.40, 0.40], default 0.0).
+    #[serde(alias = "s1")]
+    pub s1: f64,
+    #[serde(alias = "s2")]
+    pub s2: f64,
+    /// Independent lateral lip-slit cross-sectional area scale in region 3 (0.50..1.80, default 1.0).
+    /// Multiplies open lip area smoothly without affecting bilabial closure (0.0 * scale == 0.0).
+    #[serde(alias = "lip_area_scale")]
+    pub lip_area_scale: f64,
+}
+
+impl Default for TractProfileConfig {
+    fn default() -> Self {
+        TractProfileConfig {
+            c1: 0.0,
+            c2: 0.0,
+            c3: 0.0,
+            c4: 0.0,
+            c5: 0.0,
+            c6: 0.0,
+            c7: 0.0,
+            c8: 0.0,
+            s1: 0.0,
+            s2: 0.0,
+            lip_area_scale: 1.0,
+        }
+    }
+}
+
+impl TractProfileConfig {
+    pub fn clamped(self) -> Self {
+        TractProfileConfig {
+            c1: clamp(self.c1, -0.40, 0.40),
+            c2: clamp(self.c2, -0.40, 0.40),
+            c3: clamp(self.c3, -0.40, 0.40),
+            c4: clamp(self.c4, -0.40, 0.40),
+            c5: clamp(self.c5, -0.40, 0.40),
+            c6: clamp(self.c6, -0.40, 0.40),
+            c7: clamp(self.c7, -0.40, 0.40),
+            c8: clamp(self.c8, -0.40, 0.40),
+            s1: clamp(self.s1, -0.40, 0.40),
+            s2: clamp(self.s2, -0.40, 0.40),
+            lip_area_scale: clamp(self.lip_area_scale, 0.50, 1.80),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.c1 != 0.0
+            || self.c2 != 0.0
+            || self.c3 != 0.0
+            || self.c4 != 0.0
+            || self.c5 != 0.0
+            || self.c6 != 0.0
+            || self.c7 != 0.0
+            || self.c8 != 0.0
+            || self.s1 != 0.0
+            || self.s2 != 0.0
+            || self.lip_area_scale != 1.0
+    }
+}
+
 /// Bundle of optional speaker-specific physical airway extensions.
 /// All `None` preserves the baseline engine bit-for-bit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -569,6 +656,7 @@ pub struct AirwayExtensions {
     pub nasal_ext: Option<NasalExtConfig>,
     pub tongue_ext: Option<TongueExtConfig>,
     pub aero_loss: Option<AeroLossConfig>,
+    pub tract_profile: Option<TractProfileConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -612,6 +700,8 @@ pub struct HumanAirway {
     pub tongue_ext: Option<TongueExtConfig>,
     /// Active Foster-1 HF viscous damping, epilarynx flare & glottal aerodynamics config, if any.
     pub aero_loss: Option<AeroLossConfig>,
+    /// Active Story/Schroeder-Mermelstein 3D vocal-tract spatial area profile config, if any.
+    pub tract_profile: Option<TractProfileConfig>,
     pub lungs: usize,
     pub lung_port: usize,
     /// what the lung port's resistance has over the lower airways' (dyn·s/cm⁵)
@@ -717,6 +807,7 @@ impl HumanAirway {
         let nasal_ext = ext.nasal_ext.map(NasalExtConfig::clamped);
         let tongue_ext = ext.tongue_ext.map(TongueExtConfig::clamped);
         let aero_loss = ext.aero_loss.map(AeroLossConfig::clamped);
+        let tract_profile = ext.tract_profile.map(TractProfileConfig::clamped);
         let mut tract = if let Some(oa) = oral_anatomy {
             HumanVocalTract::new_with_oral(body, oa.oral_len_scale, oa.palate_height_cm, oa.oral_area_scale, oa.pharynx_area_scale)
         } else {
@@ -730,6 +821,14 @@ impl HumanAirway {
             tract.epi_inlet_scale = al.epi_inlet_scale;
             tract.epi_taper = al.epi_taper;
             tract.epi_flare_frac = al.epi_flare_frac;
+        }
+        if let Some(tp) = tract_profile
+            && tp.is_active()
+        {
+            tract.tract_profile_cos = [tp.c1, tp.c2, tp.c3, tp.c4, tp.c5, tp.c6, tp.c7, tp.c8];
+            tract.tract_profile_sin = [tp.s1, tp.s2];
+            tract.tract_profile_lip_scale = tp.lip_area_scale;
+            tract.tract_profile_active = true;
         }
         if let Some(tx) = tongue_ext {
             tract.tongue_aspect_x = tx.aspect_x;
@@ -1098,6 +1197,7 @@ impl HumanAirway {
             sublingual,
             tongue_ext,
             aero_loss,
+            tract_profile,
             lungs,
             lung_port,
             lung_port_excess,
