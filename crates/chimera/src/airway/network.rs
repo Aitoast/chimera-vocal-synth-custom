@@ -379,6 +379,9 @@ pub struct AirwayNetwork {
     pub noise_scale: f64,
     /// per-sample pitch-synchronous modulation multiplier for phase-modulated glottal jet noise (default 1.0)
     pub glottis_noise_mod: f64,
+    /// Round 19: glottal port branch index & per-sample convergent/divergent exit pressure-recovery multiplier
+    pub glottis_branch: Option<usize>,
+    pub glottis_kex_mod: f64,
     /// last output sample (radiated pressure derivative)
     pub out: f64,
 }
@@ -494,6 +497,8 @@ impl AirwayNetwork {
             hf_visc_hz: 2200.0,
             noise_scale: 1.0,
             glottis_noise_mod: 1.0,
+            glottis_branch: None,
+            glottis_kex_mod: 1.0,
             out: 0.0,
         }
     }
@@ -1074,6 +1079,8 @@ impl AirwayNetwork {
         let half_rho = 0.5 * RHO;
         let enable_energy_safe = self.energy_safe;
         let symmetric = self.symmetric_kinetic;
+        let glottis_kex_mod = self.glottis_kex_mod;
+        let glottis_branch = self.glottis_branch;
         {
             // the arrays the branch loop reads, borrowed once (checked indexing costs nothing
             // measurable here, against get_unchecked)
@@ -1167,8 +1174,13 @@ impl AirwayNetwork {
                     let ex_f = ip - inv_a[b]; // flow a→b exits into b
                     let ex_b = ip - inv_a[a]; // flow b→a exits into a
                     let kin = port_kin[j] * half_rho * ip * ip;
-                    kf = kin + port_kex[j] * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
-                    kb = kin + port_kex[j] * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
+                    let kex_eff = if glottis_kex_mod != 1.0 && Some(j) == glottis_branch {
+                        port_kex[j] * glottis_kex_mod
+                    } else {
+                        port_kex[j]
+                    };
+                    kf = kin + kex_eff * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
+                    kb = kin + kex_eff * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
                 }
                 branch_area[j] = a_eff;
                 // energy-safe momentum transfer when the inertance changes: closing (L↑) conserves
@@ -1488,5 +1500,6 @@ impl AirwayNetwork {
         self.baffle_y1 = 0.0;
         self.nostril_buf.fill(0.0);
         self.nostril_pos = 0;
+        self.glottis_kex_mod = 1.0;
     }
 }

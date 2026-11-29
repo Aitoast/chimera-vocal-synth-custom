@@ -988,6 +988,7 @@ impl HumanAirway {
             PortSpec::new(0.0, 0.3 * k).kinetic(0.37, 1.0).slit(1.4 * k)
         };
         let glottis_port = net.add_port(trachea.last_node(), pharynx.first_node(), glottis_spec);
+        net.glottis_branch = Some(glottis_port);
         net.connect(pharynx.last_node(), oral.first_node());
         let velum_port = net.add_port(pharynx.last_node(), nasal.first_node(), PortSpec::new(0.0, 1.0 * k).kinetic(0.3, 0.8));
         if let (Some(cfg), Some(fr)) = (piriform, fossa_right) {

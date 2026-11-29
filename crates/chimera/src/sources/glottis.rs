@@ -7,7 +7,7 @@
 //!  - transglottal pressure must exceed the phonation threshold (≈2–3 cmH₂O),
 //!  - wide abduction (voiceless consonants, /h/) stops vibration.
 
-use crate::math::{Drift, PI, Rng, TAU, clamp, cos, exp, js_max, js_min, ln, pow, sin, smoothstep, tanh};
+use crate::math::{Drift, PI, Rng, TAU, clamp, cos, exp, js_max, js_min, ln, pow, sin, smoothstep, sqrt, tanh};
 use crate::physics::CM_H2O;
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,79 @@ pub fn register_blend(f0: f64, cfg: RegisterExtConfig) -> f64 {
     1.0 / (1.0 + exp(-clamp(st / cfg.transition_st, -12.0, 12.0)))
 }
 
+/// Phase-locked two-margin vertical mucosal-wave glottis, independent C1 LF return-phase knee,
+/// cover-body 2nd-harmonic oscillation mode, and dynamic convergent/divergent exit pressure
+/// recovery (Titze 1988; Fant et al. 1985; Pelorson et al. 1994; Round 19).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MucosalWaveConfig {
+    /// Vertical phase lag between lower and upper vocal-fold margins as a fraction of OQ (0.0..0.45, default 0.0).
+    #[serde(alias = "mucosal_phase_lag")]
+    pub mucosal_phase_lag: f64,
+    /// Relative vibratory amplitude of the upper fold margin vs lower margin (0.50..1.50, default 1.0).
+    #[serde(alias = "upper_amp_ratio")]
+    pub upper_amp_ratio: f64,
+    /// Smooth-minimum blending radius epsilon between lower and upper glottal margins (0.005..0.30, default 0.04).
+    #[serde(alias = "margin_smooth_eps")]
+    pub margin_smooth_eps: f64,
+    /// Independent LF return-phase knee amplitude (0.0..0.55, default 0.0 = legacy `ta * 2.2`).
+    #[serde(alias = "return_knee_ratio")]
+    pub return_knee_ratio: f64,
+    /// C1 smooth fillet blend across the ph = oq closing corner (0.0..1.0, default 0.0 = legacy C0).
+    #[serde(alias = "return_c1_blend")]
+    pub return_c1_blend: f64,
+    /// Open-phase 2nd-harmonic cover-body modulation depth (-0.38..0.38, default 0.0).
+    #[serde(alias = "cover_harm2_amp")]
+    pub cover_harm2_amp: f64,
+    /// Open-phase 2nd-harmonic cover-body phase angle in radians (-PI..PI, default 0.0).
+    #[serde(alias = "cover_harm2_phase")]
+    pub cover_harm2_phase: f64,
+    /// Dynamic convergent/divergent glottal exit kinetic-loss modulation (-0.45..0.45, default 0.0).
+    /// Modulates glottis port k_exit by `clamp(1.0 + mod * tanh(3.0 * (a2 - a1)), 0.50, 1.60)`.
+    #[serde(alias = "conv_div_kex_mod")]
+    pub conv_div_kex_mod: f64,
+}
+
+impl Default for MucosalWaveConfig {
+    fn default() -> Self {
+        MucosalWaveConfig {
+            mucosal_phase_lag: 0.0,
+            upper_amp_ratio: 1.0,
+            margin_smooth_eps: 0.04,
+            return_knee_ratio: 0.0,
+            return_c1_blend: 0.0,
+            cover_harm2_amp: 0.0,
+            cover_harm2_phase: 0.0,
+            conv_div_kex_mod: 0.0,
+        }
+    }
+}
+
+impl MucosalWaveConfig {
+    pub fn clamped(self) -> Self {
+        MucosalWaveConfig {
+            mucosal_phase_lag: clamp(self.mucosal_phase_lag, 0.0, 0.45),
+            upper_amp_ratio: clamp(self.upper_amp_ratio, 0.50, 1.50),
+            margin_smooth_eps: clamp(self.margin_smooth_eps, 0.005, 0.30),
+            return_knee_ratio: clamp(self.return_knee_ratio, 0.0, 0.55),
+            return_c1_blend: clamp(self.return_c1_blend, 0.0, 1.0),
+            cover_harm2_amp: clamp(self.cover_harm2_amp, -0.38, 0.38),
+            cover_harm2_phase: clamp(self.cover_harm2_phase, -PI, PI),
+            conv_div_kex_mod: clamp(self.conv_div_kex_mod, -0.45, 0.45),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.mucosal_phase_lag != 0.0
+            || self.upper_amp_ratio != 1.0
+            || self.return_knee_ratio != 0.0
+            || self.return_c1_blend != 0.0
+            || self.cover_harm2_amp != 0.0
+            || self.conv_div_kex_mod != 0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GlottisParams {
     /// fundamental frequency (Hz)
@@ -228,6 +301,8 @@ pub struct ParametricGlottis {
     pub ext: GlottisExtConfig,
     /// F0-coupled vocal register biomechanics & LF exponential return phase (Round 11; None/inactive is bit-exact legacy)
     pub register_ext: Option<RegisterExtConfig>,
+    /// Phase-locked 2-margin vertical mucosal-wave glottis & C1 LF return knee (Round 19; None/inactive is bit-exact legacy)
+    pub mucosal_wave: Option<MucosalWaveConfig>,
     phase: f64,
     cycle_amp: f64,
     cycle_period_scale: f64,
@@ -265,6 +340,8 @@ pub struct ParametricGlottis {
     tc_coef: f64,
     /// instantaneous pitch-synchronous glottal jet vortex modulation multiplier (1.0 when disabled)
     pub jet_mod: f64,
+    /// instantaneous convergent/divergent glottal exit pressure-recovery multiplier (1.0 when disabled)
+    pub kex_mod: f64,
 }
 
 impl ParametricGlottis {
@@ -274,6 +351,7 @@ impl ParametricGlottis {
             params: DEFAULT_GLOTTIS,
             ext: GlottisExtConfig::default(),
             register_ext: None,
+            mucosal_wave: None,
             phase: 0.0,
             cycle_amp: 1.0,
             cycle_period_scale: 1.0,
@@ -302,6 +380,7 @@ impl ParametricGlottis {
             tc_sm: 0.0,
             tc_coef: 1.0 - exp(-TAU * 1800.0 / fs),
             jet_mod: 1.0,
+            kex_mod: 1.0,
         }
     }
 
@@ -312,6 +391,7 @@ impl ParametricGlottis {
         self.dp_sm = 0.0;
         self.tc_sm = 0.0;
         self.jet_mod = 1.0;
+        self.kex_mod = 1.0;
     }
 
     /// Advance one sample. `dp` is the instantaneous transglottal pressure (p_sub − p_supra).
@@ -407,33 +487,90 @@ impl ParametricGlottis {
             (p.skew, 0.0)
         };
         let ext = self.ext;
-        let eval_shape = |ph: f64, oq_v: f64| -> f64 {
-            if ta_eff > 1e-5 {
-                shape_lf(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power, ta_eff)
-            } else if ext.opening_power == 1.0 && ext.closing_power == 1.0 {
-                shape(ph, oq_v, skew_eff, p.closure_sharpness)
+        let mw_active = match &self.mucosal_wave {
+            Some(mw) if mw.is_active() => Some(*mw),
+            _ => None,
+        };
+        let pulse = if let Some(mw) = mw_active {
+            let eval_mw_full = |ph: f64, oq_v: f64| -> (f64, f64, f64) {
+                let a1 = shape_lf_mw(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power, ta_eff, mw);
+                let (mut ps, a2) = if mw.mucosal_phase_lag > 0.0 || mw.upper_amp_ratio != 1.0 {
+                    let mut ph2 = ph - mw.mucosal_phase_lag * oq_v;
+                    if ph2 < 0.0 {
+                        ph2 += 1.0;
+                    }
+                    let a2 = mw.upper_amp_ratio * shape_lf_mw(ph2, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power, ta_eff, mw);
+                    let eps = mw.margin_smooth_eps;
+                    let diff = a1 - a2;
+                    let smin = 0.5 * (a1 + a2 - sqrt(diff * diff + eps * eps)) + 0.5 * eps;
+                    let norm = js_max(0.25, js_min(1.0, mw.upper_amp_ratio));
+                    (js_max(0.0, smin / norm), a2)
+                } else {
+                    (a1, a1)
+                };
+                if mw.cover_harm2_amp != 0.0 && ps > 0.0 && ph < oq_v {
+                    let u_cyc = clamp(ph / js_max(0.05, oq_v), 0.0, 1.0);
+                    let env = sin(PI * u_cyc);
+                    ps = js_max(0.0, ps * (1.0 + mw.cover_harm2_amp * env * sin(TAU * u_cyc + mw.cover_harm2_phase)));
+                }
+                (ps, a1, a2)
+            };
+            let (mut p_out, a1, a2) = if ext.fold_asymmetry > 0.0 {
+                let mut ph_r = self.phase - self.asym_phase_lag * oq;
+                if ph_r < 0.0 {
+                    ph_r += 1.0;
+                }
+                let w_l = 0.5 * (1.0 + self.asym_amp_diff);
+                let w_r = 0.5 * (1.0 - self.asym_amp_diff);
+                let (pl, a1l, a2l) = eval_mw_full(self.phase, oq);
+                let (pr, a1r, a2r) = eval_mw_full(ph_r, oq);
+                (w_l * pl + w_r * pr, w_l * a1l + w_r * a1r, w_l * a2l + w_r * a2r)
             } else {
-                shape_ext(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power)
+                eval_mw_full(self.phase, oq)
+            };
+            if p.fry > 0.3 {
+                let ph2 = self.phase - 0.38;
+                if ph2 > 0.0 {
+                    p_out += 0.55 * smoothstep(0.3, 0.8, p.fry) * eval_mw_full(ph2, oq * 0.8).0;
+                }
             }
-        };
-        let mut pulse = if ext.fold_asymmetry > 0.0 {
-            let mut ph_r = self.phase - self.asym_phase_lag * oq;
-            if ph_r < 0.0 {
-                ph_r += 1.0;
-            }
-            let w_l = 0.5 * (1.0 + self.asym_amp_diff);
-            let w_r = 0.5 * (1.0 - self.asym_amp_diff);
-            w_l * eval_shape(self.phase, oq) + w_r * eval_shape(ph_r, oq)
+            self.kex_mod = if mw.conv_div_kex_mod != 0.0 {
+                clamp(1.0 + mw.conv_div_kex_mod * tanh(3.0 * (a2 - a1)), 0.50, 1.60)
+            } else {
+                1.0
+            };
+            p_out
         } else {
-            eval_shape(self.phase, oq)
-        };
-        if p.fry > 0.3 {
-            // second, weaker pulse shortly after the first (double pulsing typical of fry)
-            let ph2 = self.phase - 0.38;
-            if ph2 > 0.0 {
-                pulse += 0.55 * smoothstep(0.3, 0.8, p.fry) * eval_shape(ph2, oq * 0.8);
+            self.kex_mod = 1.0;
+            let eval_shape = |ph: f64, oq_v: f64| -> f64 {
+                if ta_eff > 1e-5 {
+                    shape_lf(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power, ta_eff)
+                } else if ext.opening_power == 1.0 && ext.closing_power == 1.0 {
+                    shape(ph, oq_v, skew_eff, p.closure_sharpness)
+                } else {
+                    shape_ext(ph, oq_v, skew_eff, p.closure_sharpness, ext.opening_power, ext.closing_power)
+                }
+            };
+            let mut p_out = if ext.fold_asymmetry > 0.0 {
+                let mut ph_r = self.phase - self.asym_phase_lag * oq;
+                if ph_r < 0.0 {
+                    ph_r += 1.0;
+                }
+                let w_l = 0.5 * (1.0 + self.asym_amp_diff);
+                let w_r = 0.5 * (1.0 - self.asym_amp_diff);
+                w_l * eval_shape(self.phase, oq) + w_r * eval_shape(ph_r, oq)
+            } else {
+                eval_shape(self.phase, oq)
+            };
+            if p.fry > 0.3 {
+                // second, weaker pulse shortly after the first (double pulsing typical of fry)
+                let ph2 = self.phase - 0.38;
+                if ph2 > 0.0 {
+                    p_out += 0.55 * smoothstep(0.3, 0.8, p.fry) * eval_shape(ph2, oq * 0.8);
+                }
             }
-        }
+            p_out
+        };
         let effort_scale = 0.45 + 0.75 * p.effort;
         let sc = self.sm_coef;
         self.amp_sm += sc * (p.amplitude * effort_scale - self.amp_sm);
@@ -561,4 +698,84 @@ pub fn shape_lf(ph: f64, oq: f64, skew: f64, sharp: f64, open_pow: f64, close_po
     let alpha = 1.0 / js_max(0.008, ta);
     let e_end = exp(-alpha * t_rem);
     js_max(0.0, a_knee * (exp(-alpha * (ph - oq)) - e_end) / js_max(1e-9, 1.0 - e_end))
+}
+
+/// Enhanced LF normalised area pulse with independent return-phase knee amplitude and true C1
+/// cubic-Hermite fillet across the `ph = oq` closing corner (Round 19).
+#[inline]
+pub fn shape_lf_mw(ph: f64, oq: f64, skew: f64, sharp: f64, open_pow: f64, close_pow: f64, ta: f64, mw: MucosalWaveConfig) -> f64 {
+    let ta_use = if ta > 1e-5 {
+        ta
+    } else if mw.return_knee_ratio > 0.0 || mw.return_c1_blend > 0.0 {
+        0.025
+    } else {
+        0.0
+    };
+    if ta_use <= 1e-5 {
+        return if open_pow == 1.0 && close_pow == 1.0 {
+            shape(ph, oq, skew, sharp)
+        } else {
+            shape_ext(ph, oq, skew, sharp, open_pow, close_pow)
+        };
+    }
+    let a_knee = if mw.return_knee_ratio > 0.0 {
+        clamp(mw.return_knee_ratio, 0.0, 0.55)
+    } else {
+        clamp(ta_use * 2.2, 0.0, 0.42)
+    };
+    let s = clamp(skew, 0.3, 0.9);
+    let eval_open = |x: f64| -> f64 {
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= oq {
+            return a_knee;
+        }
+        let t = x / oq;
+        if t < s {
+            let base = 0.5 - 0.5 * cos((PI * t) / s);
+            return if open_pow == 1.0 { base } else { pow(js_max(0.0, base), open_pow) };
+        }
+        let u = (t - s) / (1.0 - s);
+        let soft = 0.5 + 0.5 * cos(PI * u);
+        let hard = cos(0.5 * PI * u);
+        let raw = soft + (hard - soft) * sharp;
+        let close_raw = if close_pow == 1.0 { raw } else { pow(js_max(0.0, raw), close_pow) };
+        a_knee + (1.0 - a_knee) * close_raw
+    };
+    let t_rem = 1.0 - oq;
+    let alpha = 1.0 / js_max(0.008, ta_use);
+    let e_end = if t_rem > 1e-4 { exp(-alpha * t_rem) } else { 1.0 };
+    let denom = js_max(1e-9, 1.0 - e_end);
+    let eval_ret = |x: f64| -> f64 {
+        if t_rem <= 1e-4 || x >= 1.0 {
+            return 0.0;
+        }
+        js_max(0.0, a_knee * (exp(-alpha * (x - oq)) - e_end) / denom)
+    };
+    if mw.return_c1_blend > 0.0 && t_rem > 2e-4 {
+        let hw_max = js_min(0.08, js_min(0.45 * (1.0 - s) * oq, 0.45 * t_rem));
+        let hw = clamp(0.055 * oq * mw.return_c1_blend, 0.0, hw_max);
+        if hw > 1e-5 {
+            let x0 = oq - hw;
+            let x1 = oq + hw;
+            if ph > x0 && ph < x1 {
+                let w = 2.0 * hw;
+                let d = js_min(1e-5, 0.25 * hw);
+                let y0 = eval_open(x0);
+                let m0 = ((y0 - eval_open(x0 - d)) / d) * w;
+                let y1 = eval_ret(x1);
+                let m1 = (-alpha * a_knee * exp(-alpha * (x1 - oq)) / denom) * w;
+                let u = (ph - x0) / w;
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let y = (2.0 * u3 - 3.0 * u2 + 1.0) * y0
+                    + (u3 - 2.0 * u2 + u) * m0
+                    + (-2.0 * u3 + 3.0 * u2) * y1
+                    + (u3 - u2) * m1;
+                return js_max(0.0, y);
+            }
+        }
+    }
+    if ph < oq { eval_open(ph) } else { eval_ret(ph) }
 }

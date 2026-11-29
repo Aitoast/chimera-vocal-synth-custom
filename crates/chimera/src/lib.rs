@@ -24,7 +24,7 @@ pub mod sources {
     pub mod valves;
 }
 
-pub use sources::glottis::RegisterExtConfig;
+pub use sources::glottis::{MucosalWaveConfig, RegisterExtConfig};
 pub use voice::human_airway::{AeroLossConfig, TongueExtConfig, TractProfileConfig};
 pub use voice::human_voice::{ArticCalConfig, ExpressionConfig};
 

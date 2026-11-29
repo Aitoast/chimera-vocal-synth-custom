@@ -26,7 +26,7 @@ use chimera::phonetics::mandarin::{MandarinLexicon, is_han};
 use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::turkish;
 use chimera::phonetics::{Intonation, Plan, Syllable};
-use chimera::sources::glottis::{GlottisExtConfig, RegisterExtConfig};
+use chimera::sources::glottis::{GlottisExtConfig, MucosalWaveConfig, RegisterExtConfig};
 use chimera::voice::human_airway::{AeroLossConfig, AirwayExtensions, LarynxExtConfig, NasalExtConfig, OralAnatomyConfig, PiriformConfig, RadiationExtConfig, TongueExtConfig, TractProfileConfig, WallExtConfig};
 use chimera::voice::human_voice::{ArticCalConfig, ExpressionConfig, GlottisOverride, HumanVoice, ResonanceBias, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
@@ -952,6 +952,23 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
             fixed(cfg.reg_pressure_scale, 2),
             fixed(cfg.reg_epilarynx_shift, 2),
             fixed(cfg.reg_larynx_shift, 2),
+        );
+    }
+    if let Some(mw_val) = j.get("mucosal_wave").filter(|v| v.is_object()) {
+        let cfg: MucosalWaveConfig = serde_json::from_value(mw_val.clone())
+            .map_err(|e| format!("mucosal_wave: {e}"))?;
+        let cfg = cfg.clamped();
+        v.set_mucosal_wave(cfg);
+        println!(
+            "custom mucosal_wave: lag={} upper={} eps={} knee={} c1={} h2=({}, {}rad) kex_mod={}",
+            fixed(cfg.mucosal_phase_lag, 3),
+            fixed(cfg.upper_amp_ratio, 2),
+            fixed(cfg.margin_smooth_eps, 3),
+            fixed(cfg.return_knee_ratio, 3),
+            fixed(cfg.return_c1_blend, 2),
+            fixed(cfg.cover_harm2_amp, 2),
+            fixed(cfg.cover_harm2_phase, 2),
+            fixed(cfg.conv_div_kex_mod, 2),
         );
     }
     if let Some(ac_val) = j.get("artic_cal").filter(|v| v.is_object()) {

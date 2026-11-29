@@ -10,7 +10,7 @@ use crate::control::articulators::ArticulatorBank;
 use crate::control::score::{Blended, ControlKey, Gesture, GestureScore, Label, N_CONTROL};
 use crate::math::{PI, clamp, exp, js_max, js_min, js_sign, js_trunc_i32, pow, smoothstep, sqrt, tanh};
 use crate::physics::CM_H2O;
-use crate::sources::glottis::{GlottisExtConfig, RegisterExtConfig, register_blend};
+use crate::sources::glottis::{GlottisExtConfig, MucosalWaveConfig, RegisterExtConfig, register_blend};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -426,6 +426,8 @@ pub struct HumanVoice {
     pub oral_anatomy: Option<OralAnatomyConfig>,
     /// F0-coupled vocal register biomechanics (M1<->M2) & LF return phase Ta (Round 11)
     pub register_ext: Option<RegisterExtConfig>,
+    /// Phase-locked 2-margin vertical mucosal-wave glottis & C1 LF return knee (Round 19)
+    pub mucosal_wave: Option<MucosalWaveConfig>,
     /// Speaker-specific articulatory space calibration, Maeda synergies & high-F0 copertura (Round 15)
     pub artic_cal: Option<ArticCalConfig>,
     /// Expressive singing dynamics: breath attack/release, pitch portamento, legato gap (Round 13)
@@ -546,6 +548,7 @@ impl HumanVoice {
             glottis_ext: GlottisExtConfig::default(),
             oral_anatomy,
             register_ext: None,
+            mucosal_wave: None,
             artic_cal: None,
             expression: ExpressionConfig::default(),
             f0_curve: Vec::new(),
@@ -709,6 +712,15 @@ impl HumanVoice {
         let cfg = cfg.clamped();
         self.register_ext = Some(cfg);
         self.glottis.register_ext = Some(cfg);
+    }
+
+    /// Configure Titze (1988) phase-locked 2-margin vertical mucosal-wave glottis, C1 LF return knee,
+    /// cover-body 2nd harmonic, and dynamic convergent/divergent glottal exit pressure recovery.
+    pub fn set_mucosal_wave(&mut self, cfg: MucosalWaveConfig) {
+        let cfg = cfg.clamped();
+        self.mucosal_wave = Some(cfg);
+        self.glottis.mucosal_wave = Some(cfg);
+        self.airway.net.glottis_kex_mod = 1.0;
     }
 
     /// Configure expressive singing dynamics (breath attack/release, pitch portamento, legato gap).
@@ -930,6 +942,9 @@ impl HumanVoice {
                 net.set_fixed_pressure(lungs, self.p_lung_now + lung_excess * self.lung_flow);
                 let a = self.glottis.next(net.p[sub_node] - net.p[supra]);
                 net.set_port_area(gp, a);
+                if self.mucosal_wave.is_some() {
+                    net.glottis_kex_mod = self.glottis.kex_mod;
+                }
                 if self.airway.glottis_noise_phase_mod {
                     net.glottis_noise_mod = self.glottis.jet_mod;
                 }
