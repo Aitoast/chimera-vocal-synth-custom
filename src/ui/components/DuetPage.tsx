@@ -256,7 +256,7 @@ export function DuetPage(props: { id: string; onBack?: () => void }) {
 
   const handleGenerate = async () => {
     if (!sourceInput.trim()) {
-      setGenError("유튜브 URL(또는 로컬 오디오 경로)을 입력해 주세요.");
+      setGenError("로컬 오디오 파일 경로(MP3/WAV)를 입력해 주세요.");
       return;
     }
     setGenError(null);
@@ -372,10 +372,10 @@ export function DuetPage(props: { id: string; onBack?: () => void }) {
         >
           <div style={{ display: "grid", gridTemplateColumns: "2.2fr 1fr 1fr", gap: "0.6rem" }}>
             <label style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
-              <span>YouTube URL 또는 로컬 MP3/WAV 경로 (가사 자동 추출)</span>
+              <span>로컬 MP3/WAV 오디오 경로 (가사 자동 추출)</span>
               <input
                 type="text"
-                placeholder="https://www.youtube.com/watch?v=... 또는 C:\path\song.mp3"
+                placeholder="C:\path\song.mp3 또는 /path/song.wav"
                 value={sourceInput}
                 onChange={(e) => setSourceInput(e.target.value)}
                 disabled={generating}

@@ -73,37 +73,6 @@ def find_ffmpeg_dir() -> Optional[str]:
     return None
 
 
-def download_youtube_audio(url: str, work_dir: Path) -> Path:
-    if "/results?" in url or "/playlist?" in url:
-        raise ValueError("검색 결과나 재생목록 주소가 아닌, 개별 유튜브 영상 주소(watch?v=...)를 입력해 주세요.")
-    out_tpl = str(work_dir / "source.%(ext)s")
-    ff_dir = find_ffmpeg_dir()
-    cmd = [
-        sys.executable,
-        "-m",
-        "yt_dlp",
-        "--no-playlist",
-        "--playlist-items",
-        "1",
-        "--newline",
-        "-x",
-        "--audio-format",
-        "wav",
-        "--audio-quality",
-        "0",
-        "-o",
-        out_tpl,
-    ]
-    if ff_dir:
-        cmd.extend(["--ffmpeg-location", ff_dir])
-    cmd.append(url)
-    run_cmd(cmd, "Downloading audio with yt-dlp")
-    wavs = list(work_dir.glob("source*.wav"))
-    if not wavs:
-        raise FileNotFoundError("yt-dlp did not produce a .wav file (check ffmpeg/yt-dlp installation).")
-    return wavs[0]
-
-
 def separate_stems_demucs(audio_path: Path, work_dir: Path) -> Tuple[Path, Path]:
     sep_dir = work_dir / "separated"
     run_cmd(
@@ -308,26 +277,27 @@ def sample_pitch_and_bends(
         d_mid = mid_m - base_midi_f
         d_end = end_m - base_midi_f
 
-        if abs(d_start) >= 1.2:
+        # Reject pYIN octave-jump glitches (>5.0 st) and keep bends musical (+/-3.5 st)
+        if 1.3 <= abs(d_start) <= 5.0:
             bends.append({
                 "at": "start",
-                "len": 0.35,
-                "max": 0.25,
-                "st": round(max(-12.0, min(12.0, d_start)), 2),
+                "len": 0.30,
+                "max": 0.20,
+                "st": round(max(-3.5, min(3.5, d_start)), 2),
             })
-        if abs(d_end) >= 1.2:
+        if 1.3 <= abs(d_end) <= 5.0:
             bends.append({
                 "at": "end",
-                "len": 0.35,
-                "max": 0.25,
-                "st": round(max(-12.0, min(12.0, d_end)), 2),
+                "len": 0.30,
+                "max": 0.20,
+                "st": round(max(-3.5, min(3.5, d_end)), 2),
             })
-        if not bends and abs(d_mid) >= 1.8:
+        if not bends and 1.8 <= abs(d_mid) <= 5.0:
             bends.append({
                 "at": "middle",
-                "len": 0.40,
-                "max": 0.25,
-                "st": round(max(-12.0, min(12.0, d_mid)), 2),
+                "len": 0.35,
+                "max": 0.20,
+                "st": round(max(-3.5, min(3.5, d_mid)), 2),
             })
 
     return base_midi, bends
@@ -345,14 +315,12 @@ def sample_pitch_midi(times: np.ndarray, f0: np.ndarray, s0: float, s1: float, f
 
 
 def pick_scat_syllable(centroid_hz: float, midi_val: int, is_short: bool) -> str:
-    """Pick an expressive CHIMERA-safe syllable matching the acoustic brightness of the vocal hit."""
-    if centroid_hz < 950:
+    """Pick a clean musical scat syllable (bum/dum/da) instead of laughing ah/ha."""
+    if centroid_hz < 1850:
         return "bum" if is_short else "oo"
-    if centroid_hz < 1700:
-        return "ah" if not is_short else "ha"
-    if centroid_hz < 2600:
-        return "ya"
-    return "ee" if midi_val >= 76 else "ya"
+    if centroid_hz < 2800:
+        return "dum" if is_short else "da"
+    return "da"
 
 
 def analyze_vocals_pitch(vocals_wav: Path, max_duration: float = 0.0):
@@ -783,6 +751,30 @@ def assign_voices(
     return per_voice
 
 
+PHYSICAL_EXT_KEYS = (
+    "piriform",
+    "larynx_ext",
+    "glottis_ext",
+    "oral_anatomy",
+    "wall_ext",
+    "radiation_ext",
+    "nasal_ext",
+    "register_ext",
+    "tongue_ext",
+    "artic_cal",
+    "aero_loss",
+    "tract_profile",
+    "mucosal_wave",
+)
+
+DEFAULT_SING_EXPRESSION = {
+    "breath_attack_s": 0.036,
+    "breath_release_s": 0.065,
+    "pitch_glide_s": 0.048,
+    "legato_gap_s": 0.16,
+}
+
+
 def build_melody_json(
     assigned_phrases: List[dict],
     bpm: float,
@@ -790,6 +782,15 @@ def build_melody_json(
     target_midi: Optional[float] = None,
     chimera_exe: Optional[Path] = None,
     source_patch: Optional[dict] = None,
+    custom_body: Optional[dict] = None,
+    resonance_bias: Optional[dict] = None,
+    glottis_override: Optional[dict] = None,
+    physical_exts: Optional[dict] = None,
+    expression_cfg: Optional[dict] = None,
+    vocal_times: Optional[np.ndarray] = None,
+    vocal_f0: Optional[np.ndarray] = None,
+    vocal_rms: Optional[np.ndarray] = None,
+    enable_f0_curve: bool = True,
 ) -> dict:
     spb = 60.0 / bpm
     notes: List[List[float]] = []
@@ -797,31 +798,20 @@ def build_melody_json(
     cursor_beats = 0.0
     all_bends: List[List[dict]] = []
 
+    all_raw_midis = [e[0] for p in assigned_phrases for e in p["notes_sec"] if e[0] > 0]
+    track_med = float(np.median(all_raw_midis)) if all_raw_midis else 65.0
+    if target_midi is not None:
+        desired_center = float(target_midi)
+    elif body_type == "male":
+        desired_center = 54.0
+    elif body_type == "child":
+        desired_center = 72.0
+    else:
+        desired_center = 66.0
+    oct_shift = int(round((desired_center - track_med) / 12.0)) * 12
+
     def fit_midi(m: int) -> int:
-        if target_midi is not None:
-            lo = max(42, int(round(target_midi - 9)))
-            hi = min(84, int(round(target_midi + 9)))
-            while m > hi:
-                m -= 12
-            while m < lo:
-                m += 12
-            return m
-        if body_type == "male":
-            while m > 64:
-                m -= 12
-            while m < 45:
-                m += 12
-        elif body_type == "child":
-            while m < 64:
-                m += 12
-            while m > 84:
-                m -= 12
-        else:
-            while m < 57:
-                m += 12
-            while m > 78:
-                m -= 12
-        return m
+        return max(42, min(84, int(m + oct_shift)))
 
     for p in assigned_phrases:
         start_beats = max(cursor_beats, round(p["t_start"] / spb, 3))
@@ -862,8 +852,52 @@ def build_melody_json(
         "lyrics": lyrics_str,
         "notes": notes,
     }
+    if custom_body:
+        out_obj["body"] = custom_body
+    if resonance_bias:
+        out_obj["resonance"] = resonance_bias
+    if glottis_override:
+        out_obj["glottis"] = glottis_override
     if source_patch:
         out_obj["source"] = source_patch
+    if physical_exts:
+        for ext_k in PHYSICAL_EXT_KEYS:
+            if physical_exts.get(ext_k):
+                out_obj[ext_k] = physical_exts[ext_k]
+    out_obj["expression"] = dict(expression_cfg) if expression_cfg else dict(DEFAULT_SING_EXPRESSION)
+
+    # Continuous expressive pitch (f0_curve) & diaphragm breath dynamics (pressure_curve) from source vocals
+    if vocal_times is not None and vocal_rms is not None and len(vocal_times) > 10 and assigned_phrases:
+        active_windows = [(p["t_start"] - 0.05, p["t_end"] + 0.08) for p in assigned_phrases]
+        rms_pos = vocal_rms[vocal_rms > 1e-4]
+        rms_ref = float(np.percentile(rms_pos, 72)) if len(rms_pos) > 5 else 0.08
+        step_s = 0.04  # 25 Hz control curve
+        last_t = -1.0
+        f0_pts: List[List[float]] = []
+        p_pts: List[List[float]] = []
+        oct_ratio = 2.0 ** (oct_shift / 12.0)
+        for idx_t in range(len(vocal_times)):
+            tv = float(vocal_times[idx_t])
+            if tv - last_t < step_s:
+                continue
+            if not any(w0 <= tv <= w1 for w0, w1 in active_windows):
+                continue
+            last_t = tv
+            t_score = round(CHIMERA_T0 + tv, 4)
+            # Continuous subglottal pressure scaling (0.55..1.35) from smoothed vocal RMS
+            r_norm = float(vocal_rms[idx_t]) / max(1e-5, rms_ref)
+            p_scale = max(0.55, min(1.35, 0.55 + 0.65 * (r_norm ** 0.65)))
+            p_pts.append([t_score, round(p_scale, 3)])
+            if enable_f0_curve and vocal_f0 is not None and idx_t < len(vocal_f0):
+                fv = float(vocal_f0[idx_t])
+                if not math.isnan(fv) and fv > 50.0:
+                    f_shifted = fv * oct_ratio
+                    if 75.0 <= f_shifted <= 1100.0:
+                        f0_pts.append([t_score, round(f_shifted, 2)])
+        if len(p_pts) >= 4:
+            out_obj["pressure_curve"] = p_pts
+        if len(f0_pts) >= 4:
+            out_obj["f0_curve"] = f0_pts
 
     # Attach real per-syllable pitch bends via CHIMERA's native `syllables` schema!
     if chimera_exe is not None and any(all_bends):
@@ -944,10 +978,8 @@ def mix_mr_and_vocals(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Auto-generate a CHIMERA 3D multi-voice show from audio.")
-    src_group = parser.add_mutually_exclusive_group(required=True)
-    src_group.add_argument("--url", help="YouTube URL (requires yt-dlp)")
-    src_group.add_argument("--audio", help="Path to local MP3/WAV audio file")
+    parser = argparse.ArgumentParser(description="Auto-generate a CHIMERA 3D multi-voice show from a local audio file.")
+    parser.add_argument("--audio", required=True, help="Path to local MP3/WAV audio file")
     parser.add_argument("--lyrics", default="", help="Optional UTF-8 lyrics file (omit to auto-transcribe)")
     parser.add_argument("--lang", default="auto", help="Whisper language hint: auto, en, ko, ja (default: auto)")
     parser.add_argument("--whisper-model", default="large-v3-turbo", help="faster-whisper model size (default: large-v3-turbo)")
@@ -979,7 +1011,7 @@ def main() -> None:
     for rv in raw_voices:
         key = rv.lower()
         if key in {"male", "female", "child"}:
-            voice_specs.append({"body": key, "label": key.capitalize(), "target_midi": None, "source": None})
+            voice_specs.append({"body": key, "label": key.capitalize(), "target_midi": None, "source": None, "custom_body": None, "resonance": None, "glottis": None, "physical_exts": None, "expression": None})
         elif key in presets_map:
             pr = presets_map[key]
             cp = pr.get("chimera_preset", pr)
@@ -988,7 +1020,12 @@ def main() -> None:
                 body = "female"
             t_midi = pr.get("acoustics", {}).get("median_midi")
             src_patch = cp.get("source")
-            voice_specs.append({"body": body, "label": pr.get("name", rv), "target_midi": t_midi, "source": src_patch})
+            c_body = cp.get("custom_body")
+            res_bias = cp.get("resonance")
+            gl_ov = cp.get("glottis")
+            phys_exts = {k: cp[k] for k in PHYSICAL_EXT_KEYS if cp.get(k)}
+            expr_cfg = cp.get("expression")
+            voice_specs.append({"body": body, "label": pr.get("name", rv), "target_midi": t_midi, "source": src_patch, "custom_body": c_body, "resonance": res_bias, "glottis": gl_ov, "physical_exts": phys_exts or None, "expression": expr_cfg})
         else:
             raise ValueError(f"Unsupported voice '{rv}'. Use male, female, child, or a saved custom synth ID.")
     voices = [vs["body"] for vs in voice_specs]
@@ -998,13 +1035,10 @@ def main() -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     show_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Source audio
-    if args.url:
-        audio_path = download_youtube_audio(args.url, work_dir)
-    else:
-        audio_path = Path(args.audio).resolve()
-        if not audio_path.exists():
-            raise FileNotFoundError(f"Audio file not found: {audio_path}")
+    # 1. Source audio (local file only)
+    audio_path = Path(args.audio).resolve()
+    if not audio_path.exists():
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
     find_ffmpeg_dir()
 
@@ -1060,7 +1094,23 @@ def main() -> None:
         tele_path = show_dir / f"{stem}.tele"
         wav_stem = show_dir / stem
 
-        melody_obj = build_melody_json(assigned[idx], bpm, body_type, target_midi=vs["target_midi"], chimera_exe=chimera_exe, source_patch=vs.get("source"))
+        melody_obj = build_melody_json(
+            assigned[idx],
+            bpm,
+            body_type,
+            target_midi=vs["target_midi"],
+            chimera_exe=chimera_exe,
+            source_patch=vs.get("source"),
+            custom_body=vs.get("custom_body"),
+            resonance_bias=vs.get("resonance"),
+            glottis_override=vs.get("glottis"),
+            physical_exts=vs.get("physical_exts"),
+            expression_cfg=vs.get("expression"),
+            vocal_times=times,
+            vocal_f0=f0,
+            vocal_rms=rms,
+            enable_f0_curve=(args.mode != "harmony" or idx == 0),
+        )
         mel_path.write_text(json.dumps(melody_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
         run_cmd(

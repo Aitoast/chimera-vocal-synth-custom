@@ -16,3 +16,6 @@ sandman_*.json
 twinkle_kr.json
 mix_sandman.ts
 make_sandman_show.ts
+GEMINI.md
+__pycache__/
+apply_stage23_patch.py

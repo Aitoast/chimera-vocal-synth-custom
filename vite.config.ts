@@ -273,15 +273,21 @@ function autoShowPlugin(): Plugin {
             if (!source) {
               res.statusCode = 400;
               res.setHeader("Content-Type", "application/json; charset=utf-8");
-              res.end(JSON.stringify({ ok: false, error: "유튜브 URL(또는 로컬 오디오 경로)을 입력해 주세요." }));
+              res.end(JSON.stringify({ ok: false, error: "로컬 오디오 파일 경로(MP3/WAV)를 입력해 주세요." }));
               return;
             }
 
-            const isUrl = /^https?:\/\//i.test(source);
+            if (/^https?:\/\//i.test(source)) {
+              res.statusCode = 400;
+              res.setHeader("Content-Type", "application/json; charset=utf-8");
+              res.end(JSON.stringify({ ok: false, error: "로컬 오디오 파일 경로(MP3/WAV)만 지원합니다." }));
+              return;
+            }
+
             const scriptArgs = [
               "-u",
               "auto_show.py",
-              isUrl ? "--url" : "--audio",
+              "--audio",
               source,
               "--id",
               id,
