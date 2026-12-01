@@ -19,15 +19,39 @@ make_sandman_show.ts
 __pycache__/
 apply_stage23_patch.py
 
-# AI agent instructions & local assistant docs
+# AI agent instructions, rules, prompts, skills & configs (md and non-md)
 AGENTS.md
 CLAUDE.md
 GEMINI.md
 CODEX.md
 COPILOT.md
 CURSOR.md
+CONTRIBUTING.md
+docs/hill-climb/
 .github/copilot-instructions.md
+.github/pull_request_template.md
+.github/instructions/
+.github/prompts/
+.cursorrules
+.cursorignore
+.windsurfrules
+.clinerules
+.roorules
+.aider*
+*.mdc
+skills-lock.json
+.mcp.json
+mcp.json
+.herdr*
 .agents/
 .claude/
 .gemini/
 .cursor/
+.codex/
+.windsurf/
+.cline/
+.roo/
+.antigravity/
+.copilot/
+.aider/
+.herdr/
